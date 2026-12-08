@@ -1,0 +1,10 @@
+streamlit>=1.35
+yt-dlp
+google-genai
+faster-whisper
+edge-tts
+
+neonui==0.1.0
+
+Pillow
+numpy

@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="sq">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Albanian AI Studio — AI Video Captioner</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html { scroll-behavior: smooth; }
+        body {
+            font-family: 'Inter', sans-serif;
+            background: #0a0a0f;
+            color: #f8fafc;
+            line-height: 1.6;
+            overflow-x: hidden;
+        }
+
+        /* HEADER */
+        header {
+            position: fixed;
+            top: 0; left: 0; right: 0;
+            z-index: 1000;
+            padding: 16px 48px;
+            background: rgba(10, 10, 15, 0.8);
+            backdrop-filter: blur(20px);
+            border-bottom: 1px solid rgba(255,255,255,0.06);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .logo {
+            font-size: 22px;
+            font-weight: 800;
+            background: linear-gradient(135deg, #6366f1, #ec4899);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        nav ul { display: flex; gap: 32px; list-style: none; }
+        nav ul li a {
+            color: #94a3b8;
+            text-decoration: none;
+            font-weight: 500;
+            font-size: 15px;
+            transition: color 0.2s;
+        }
+        nav ul li a:hover { color: #fff; }
+        .header-cta {
+            padding: 10px 24px;
+            background: linear-gradient(135deg, #6366f1, #8b5cf6);
+            color: white;
+            border-radius: 12px;
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 14px;
+            transition: all 0.2s;
+            box-shadow: 0 4px 14px rgba(99, 102, 241, 0.4);
+        }
+        .header-cta:hover { transform: translateY(-2px); }
+
+        /* HERO */
+        .hero {
+            padding: 180px 48px 100px;
+            text-align: center;
+            position: relative;
+            overflow: hidden;
+        }
+        .hero::before {
+            content: '';
+            position: absolute;
+            top: -50%; left: 50%;
+            transform: translateX(-50%);
+            width: 1000px; height: 1000px;
+            background: radial-gradient(circle, rgba(99,102,241,0.15) 0%, transparent 70%);
+            pointer-events: none;
+        }
+        .hero-badge {
+            display: inline-block;
+            padding: 8px 18px;
+            border-radius: 999px;
+            background: rgba(99, 102, 241, 0.1);
+            border: 1px solid rgba(99, 102, 241, 0.3);
+            color: #a5b4fc;
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1px;
+            margin-bottom: 28px;
+        }
+        .hero h1 {
+            font-size: 72px;
+            font-weight: 900;
+            line-height: 1.05;
+            letter-spacing: -0.03em;
+            margin-bottom: 24px;
+            background: linear-gradient(180deg, #ffffff 30%, #a5b4fc 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        .hero p {
+            font-size: 20px;
+            color: #94a3b8;
+            max-width: 680px;
+            margin: 0 auto 40px;
+        }
+        .hero-buttons {
+            display: flex;
+            gap: 16px;
+            justify-content: center;
+            flex-wrap: wrap;
+        }
+        .btn-primary {
+            padding: 16px 36px;
+            background: linear-gradient(135deg, #6366f1, #8b5cf6);
+            color: white;
+            border-radius: 14px;
+            text-decoration: none;
+            font-weight: 700;
+            font-size: 16px;
+            transition: all 0.2s;
+            box-shadow: 0 8px 30px rgba(99, 102, 241, 0.5);
+        }
+        .btn-primary:hover { transform: translateY(-3px); box-shadow: 0 12px 40px rgba(99, 102, 241, 0.7); }
+        .btn-secondary {
+            padding: 16px 36px;
+            background: transparent;
+            color: white;
+            border-radius: 14px;
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 16px;
+            border: 1px solid rgba(255,255,255,0.15);
+            transition: all 0.2s;
+        }
+        .btn-secondary:hover { background: rgba(255,255,255,0.05); }
+
+        /* VIDEO DEMO */
+        .video-demo {
+            max-width: 1100px;
+            margin: 0 auto 120px;
+            padding: 0 48px;
+        }
+        .video-frame {
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            border-radius: 24px;
+            padding: 100px 40px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            border: 1px solid rgba(255,255,255,0.08);
+            box-shadow: 0 24px 80px rgba(99, 102, 241, 0.2);
+        }
+        .play-btn {
+            width: 90px; height: 90px;
+            border-radius: 50%;
+            background: linear-gradient(135deg, #6366f1, #8b5cf6);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 32px;
+            color: white;
+            margin-bottom: 24px;
+            box-shadow: 0 12px 40px rgba(99, 102, 241, 0.6);
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+        .play-btn:hover { transform: scale(1.1); }
+        .video-frame p { color: #94a3b8; font-size: 16px; }
+
+        /* FEATURES */
+        .features {
+            padding: 100px 48px;
+            max-width: 1280px;
+            margin: 0 auto;
+        }
+        .section-title {
+            text-align: center;
+            font-size: 48px;
+            font-weight: 900;
+            margin-bottom: 16px;
+            letter-spacing: -0.02em;
+        }
+        .section-sub {
+            text-align: center;
+            font-size: 18px;
+            color: #94a3b8;
+            max-width: 640px;
+            margin: 0 auto 64px;
+        }
+        .feature-grid {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 24px;
+        }
+        .feature-card {
+            background: #141420;
+            border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 24px;
+            padding: 36px 28px;
+            transition: all 0.3s;
+        }
+        .feature-card:hover {
+            transform: translateY(-6px);
+            border-color: rgba(99,102,241,0.5);
+            box-shadow: 0 20px 60px rgba(99, 102, 241, 0.25);
+        }
+        .feature-icon {
+            width: 60px; height: 60px;
+            border-radius: 16px;
+            background: linear-gradient(135deg, #6366f1, #8b5cf6);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 28px;
+            margin-bottom: 24px;
+        }
+        .feature-card h3 {
+            font-size: 20px;
+            font-weight: 700;
+            margin-bottom: 12px;
+        }
+        .feature-card p {
+            color: #94a3b8;
+            font-size: 14px;
+        }
+
+        /* HOW IT WORKS */
+        .how-it-works {
+            padding: 100px 48px;
+            background: #0d0d15;
+        }
+        .steps {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 32px;
+            max-width: 1100px;
+            margin: 64px auto 0;
+        }
+        .step {
+            text-align: center;
+            padding: 32px;
+        }
+        .step-number {
+            width: 60px; height: 60px;
+            border-radius: 50%;
+            background: linear-gradient(135deg, #6366f1, #ec4899);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 24px;
+            font-weight: 800;
+            margin: 0 auto 24px;
+        }
+        .step h3 { font-size: 22px; font-weight: 700; margin-bottom: 12px; }
+        .step p { color: #94a3b8; font-size: 15px; }
+
+        /* TESTIMONIALS */
+        .testimonials {
+            padding: 100px 48px;
+            max-width: 1100px;
+            margin: 0 auto;
+        }
+        .testimonial-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 24px;
+            margin-top: 64px;
+        }
+        .testimonial {
+            background: #141420;
+            border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 20px;
+            padding: 32px;
+        }
+        .testimonial p {
+            font-size: 15px;
+            color: #cbd5e1;
+            margin-bottom: 20px;
+            font-style: italic;
+        }
+        .testimonial-author { font-weight: 700; font-size: 14px; }
+        .testimonial-role { font-size: 13px; color: #64748b; }
+
+        /* CTA SECTION */
+        .cta-section {
+            padding: 120px 48px;
+            text-align: center;
+            background: linear-gradient(135deg, rgba(99,102,241,0.1), rgba(236,72,153,0.1));
+        }
+        .cta-section h2 {
+            font-size: 52px;
+            font-weight: 900;
+            margin-bottom: 24px;
+            letter-spacing: -0.02em;
+        }
+        .cta-section p {
+            font-size: 20px;
+            color: #94a3b8;
+            margin-bottom: 40px;
+        }
+
+        /* FOOTER */
+        footer {
+            padding: 60px 48px 40px;
+            border-top: 1px solid rgba(255,255,255,0.08);
+            text-align: center;
+        }
+        footer p { color: #64748b; font-size: 14px; }
+        footer .logo { font-size: 20px; margin-bottom: 16px; display: inline-block; }
+
+        /* MOBILE */
+        @media (max-width: 900px) {
+            header { padding: 12px 20px; }
+            nav ul { display: none; }
+            .hero { padding: 140px 20px 60px; }
+            .hero h1 { font-size: 42px; }
+            .hero p { font-size: 17px; }
+            .section-title { font-size: 32px; }
+            .feature-grid, .steps, .testimonial-grid { grid-template-columns: 1fr; }
+            .video-demo, .features, .how-it-works, .testimonials { padding-left: 20px; padding-right: 20px; }
+            .cta-section { padding: 80px 20px; }
+            .cta-section h2 { font-size: 32px; }
+        }
+    </style>
+</head>
+<body>
+
+    <!-- HEADER -->
+    <header>
+        <div class="logo">✨ Albanian AI Studio</div>
+        <nav>
+            <ul>
+                <li><a href="#features">Features</a></li>
+                <li><a href="#how">How it works</a></li>
+                <li><a href="#testimonials">Testimonials</a></li>
+            </ul>
+        </nav>
+        <a href="http://localhost:8501" class="header-cta">Try it now →</a>
+    </header>
+
+    <!-- HERO -->
+    <section class="hero">
+        <div class="hero-badge">✨ POWERED BY AI</div>
+        <h1>AI që e redakton videon<br>si montator profesionist</h1>
+        <p>Ngarko një video, merr titra në shqip, klipе vertikale për TikTok/Reels, dhe përmbledhje me narracion — brenda pak minutash. Pa përvojë, pa pajisje speciale.</p>
+        <div class="hero-buttons">
+            <a href="http://localhost:8501" class="btn-primary">Filloni Falas →</a>
+            <a href="#features" class="btn-secondary">Mëso Më Shumë</a>
+        </div>
+    </section>
+
+    <!-- VIDEO DEMO -->
+    <div class="video-demo">
+        <div class="video-frame">
+            <div class="play-btn">▶</div>
+            <p>Demo video — Shiko si funksionon</p>
+        </div>
+    </div>
+
+    <!-- FEATURES -->
+    <section class="features" id="features">
+        <h2 class="section-title">Gjithçka që ju duhet</h2>
+        <p class="section-sub">Nga transkriptimi në klipet virale — të gjitha në një vend.</p>
+        <div class="feature-grid">
+            <div class="feature-card">
+                <div class="feature-icon">🎬</div>
+                <h3>Auto Captions</h3>
+                <p>Titra të stilizuar me theksim fjalësh, gati për burn-in në video.</p>
+            </div>
+            <div class="feature-card">
+                <div class="feature-icon">🌐</div>
+                <h3>Përkthim</h3>
+                <p>Anglisht → Shqip me Gemini, cilësi profesionale dhe e saktë.</p>
+            </div>
+            <div class="feature-card">
+                <div class="feature-icon">📱</div>
+                <h3>Klipе 9:16</h3>
+                <p>Momente kryesore për TikTok, Reels dhe Shorts, automatikisht.</p>
+            </div>
+            <div class="feature-card">
+                <div class="feature-icon">🎙️</div>
+                <h3>Përmbledhje</h3>
+                <p>Narracion në anglisht + titra shqip, nga videoja juaj.</p>
+            </div>
+        </div>
+    </section>
+
+    <!-- HOW IT WORKS -->
+    <section class="how-it-works" id="how">
+        <h2 class="section-title">Si funksionon</h2>
+        <p class="section-sub">Tre hapa të thjeshtë për të marrë titrat profesionale.</p>
+        <div class="steps">
+            <div class="step">
+                <div class="step-number">1</div>
+                <h3>Ngarko</h3>
+                <p>Ngarko një video MP4/MOV ose vendos URL-në e videos.</p>
+            </div>
+            <div class="step">
+                <div class="step-number">2</div>
+                <h3>Përpuno</h3>
+                <p>AI transkripton, përkthen në shqip dhe krijon titrat.</p>
+            </div>
+            <div class="step">
+                <div class="step-number">3</div>
+                <h3>Shkarko</h3>
+                <p>Merr videon me titra të integruara ose klipet vertikale.</p>
+            </div>
+        </div>
+    </section>
+
+    <!-- TESTIMONIALS -->
+    <section class="testimonials" id="testimonials">
+        <h2 class="section-title">Çfarë thonë përdoruesit</h2>
+        <div class="testimonial-grid">
+            <div class="testimonial">
+                <p>"Kursen kohë dhe jep rezultate profesionale. Titrat në shqip janë të sakta dhe të bukura."</p>
+                <div class="testimonial-author">Arben K.</div>
+                <div class="testimonial-role">Content Creator</div>
+            </div>
+            <div class="testimonial">
+                <p>"Klipet 9:16 janë gati për TikTok në sekonda. Nuk mund të kërkoja më shumë."</p>
+                <div class="testimonial-author">Elira M.</div>
+                <div class="testimonial-role">Social Media Manager</div>
+            </div>
+            <div class="testimonial">
+                <p>"Përkthimi me Gemini është i saktë dhe i shpejtë. Një mjet i pazëvendësueshëm."</p>
+                <div class="testimonial-author">Genti B.</div>
+                <div class="testimonial-role">Video Editor</div>
+            </div>
+        </div>
+    </section>
+
+    <!-- CTA -->
+    <section class="cta-section">
+        <h2>Gati për të filluar?</h2>
+        <p>Hyr në Studio dhe krijo titrat e tua të para në shqip.</p>
+        <a href="http://localhost:8501" class="btn-primary">Hyr në Studio →</a>
+    </section>
+
+    <!-- FOOTER -->
+    <footer>
+        <div class="logo">✨ Albanian AI Studio</div>
+        <p>© 2026 Albanian AI Studio. Të gjitha të drejtat e rezervuara.</p>
+    </footer>
+
+</body>
+</html>

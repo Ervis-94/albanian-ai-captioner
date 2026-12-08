@@ -1,0 +1,3219 @@
+"""
+Albanian AI Captioner (Streamlit), local transcription + Gemini translation.
+
+English video (upload or URL) -> faster-whisper (local, CPU) -> Gemini translation
+to Albanian -> manual editing -> FFmpeg burn-in export (classic or TikTok/Reels style)
+-> optional: automatic vertical 9:16 clips of the key moments.
+
+Run:  streamlit run app.py
+"""
+from __future__ import annotations
+
+import atexit
+import asyncio
+import hashlib
+import json
+import logging
+log = logging.getLogger("captioner")
+CLIP_SYSTEM_PROMPT = (
+    "You are a senior short-form video editor. You receive a chronological transcript "
+    "split into numbered subtitle cues. A cue is only a timing fragment and is NOT "
+    "necessarily a complete sentence or idea. Select up to target_clips genuinely "
+    "engaging clips for TikTok, Reels and Shorts. The transcript includes original "
+    "English and its Albanian translation; use BOTH to understand the full meaning. "
+    "CRITICAL EDITING RULES: (1) Every clip must make complete sense to a viewer who "
+    "has never seen the source video. (2) Start at the beginning of a complete thought, "
+    "not halfway through a sentence, explanation, story or answer. If a strong line is "
+    "an answer that depends on a question, include the question or enough preceding "
+    "context. Include a short setup when needed; do not start with dangling words such "
+    "as 'because', 'but', 'so', 'and', 'this', 'they', or an unexplained pronoun. "
+    "(3) End only AFTER the thought is complete: include the full sentence and any "
+    "essential conclusion, result or punchline. Never cut after an unfinished clause, "
+    "before the answer, or in the middle of a sentence. Prefer cue boundaries that end "
+    "with . ? ! or equivalent punctuation, but inspect the meaning because punctuation "
+    "and cue boundaries may be imperfect. (4) Treat adjacent cues as one continuous "
+    "spoken passage; read several cues before and after every candidate boundary. "
+    "(5) Duration must be between min_seconds and max_seconds AFTER including the "
+    "context needed for a complete clip. If no complete, understandable edit fits, "
+    "skip it rather than making an incoherent short clip. (6) Clips must not overlap. "
+    "Choose fewer excellent clips rather than filling the quota with weak or incomplete "
+    "ones. Prefer a strong hook, a clear development and a satisfying ending. Avoid "
+    "greetings, housekeeping, sponsor reads and filler. Rank by likely viewer retention. "
+    "Return ONLY JSON: {\"clips\":[{\"start_id\":<int>,\"end_id\":<int>,"
+    "\"title\":<short Albanian title, max 8 words>,\"reason\":<one English sentence>}]}. "
+    "Use only cue IDs present in the input."
+)
+TRANSLATION_SYSTEM_PROMPT = (
+    "You are a professional subtitle translator from English to Albanian "
+    "(standard Albanian, Shqip). Use correct Albanian orthography, including "
+    "the letters ë and ç. Translate each entry faithfully and concisely so it "
+    "stays readable on screen. Keep proper names, brand names and numbers. "
+    "The entries are consecutive subtitles from the same video, so use "
+    "neighbouring entries for context, but never merge, split, drop or reorder "
+    "entries. Respond ONLY with JSON of the form "
+    '{"translations":[{"id":<int>,"text":"<Albanian text>"}]} containing '
+    "exactly one item per input id."
+)
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import time
+import unicodedata
+import wave
+from neonui import apply_theme
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Callable
+from urllib.parse import urlparse
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+import streamlit as st
+import yt_dlp
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+
+
+
+MAX_CLIP_SECONDS = 180
+PRE_ROLL = 0.35
+POST_ROLL = 0.65
+CLIP_W = 1080
+CLIP_H = 1920
+LAYOUTS = [
+    "Blurred background (whole frame visible)",
+    "Center crop (fills the screen)",
+]
+OUTPUT_ROOT = Path(__file__).resolve().parent / "clips"
+WHISPER_SIZES = ["base", "small", "medium"]
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+TRANSLATION_BATCH_SIZE = 40
+BURN_IN_LINE_WIDTH = 42
+MAX_CUE_CHARS = 80
+MAX_CUE_SECONDS = 6.0
+RETRY_DELAYS = [15, 30, 60]
+RETRY_CODES = (429, 500, 503, 504)
+PLAYER_MAX_MB = 150
+DOWNLOAD_MAX_MB = 400
+MAX_GROUP_WORDS = 3
+PREVIEW_SECONDS = 10
+FONT_CHOICES = {
+    "Impact": ("Impact", "impact.ttf", 0),
+    "Arial Black": ("Arial Black", "ariblk.ttf", 0),
+    "Arial Bold": ("Arial", "arialbd.ttf", -1),
+}
+FALLBACK_WIDTH_FACTOR = {"Impact": 0.47, "Arial Black": 0.62, "Arial Bold": 0.65}
+HIGHLIGHT_COLORS = {
+    "Yellow": "00E6FF",
+    "Green": "14FF39",
+    "Cyan": "FFE500",
+    "Pink": "A040FF",
+    "Orange": "008CFF",
+}
+POSITIONS = ["Lower-middle", "Center"]
+def apply_professional_theme() -> None:
+    if "theme_mode" not in st.session_state:
+        st.session_state.theme_mode = "dark"
+
+    is_light = st.session_state.theme_mode == "light"
+    theme_attr = "light" if is_light else "dark"
+
+    bg = "#f8fafc" if is_light else "#0a0a0f"
+    panel = "#ffffff" if is_light else "#141420"
+    border = "#e2e8f0" if is_light else "#2a2a3a"
+    text = "#0f172a" if is_light else "#f8fafc"
+    muted = "#64748b" if is_light else "#94a3b8"
+    input_bg = "#ffffff" if is_light else "#141420"
+    input_border = "#cbd5e1" if is_light else "#2a2a3a"
+    sidebar_bg = "#ffffff" if is_light else "#0d0d15"
+    gradient_hero = "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #ec4899 100%)"
+    gradient_btn = "linear-gradient(135deg, #6366f1, #8b5cf6)"
+    card_shadow = "0 4px 24px rgba(0,0,0,0.06)" if is_light else "0 4px 24px rgba(0,0,0,0.4)"
+
+    st.markdown(f"""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
+    * {{ box-sizing: border-box; }}
+    html, body, [class*="css"] {{ font-family: 'Inter', sans-serif !important; }}
+    .stApp {{ background: {bg}; color: {text}; }}
+    [data-testid="stHeader"] {{ background: transparent; }}
+    .block-container {{ max-width: 1280px; padding: 2rem 1.5rem 6rem 1.5rem; }}
+    .stApp p, .stApp span, .stApp label, .stApp h1, .stApp h2, .stApp h3, .stApp h4 {{ color: {text} !important; letter-spacing: -0.01em; }}
+    .stApp [data-testid="stWidgetLabel"] label {{ color: {muted} !important; font-weight: 500; }}
+    .stApp [data-testid="stCaptionContainer"] {{ color: {muted} !important; }}
+    [data-testid="stSidebar"] {{ background: {sidebar_bg}; border-right: 1px solid {border}; }}
+    [data-testid="stSidebar"] * {{ color: {text} !important; }}
+    .stButton > button {{ background: {gradient_btn} !important; color: #ffffff !important; border: none !important; border-radius: 12px; padding: 0.7rem 1.5rem; font-weight: 600; font-size: 0.95rem; transition: all 0.2s ease; box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35); }}
+    .stButton > button:hover {{ transform: translateY(-2px); box-shadow: 0 6px 20px rgba(99, 102, 241, 0.5); }}
+    .stButton > button[kind="secondary"] {{ background: transparent !important; color: {text} !important; border: 1px solid {border} !important; box-shadow: none; }}
+    .stButton > button[kind="secondary"]:hover {{ background: {panel} !important; border-color: #6366f1 !important; }}
+    input, textarea {{ background: {input_bg} !important; color: {text} !important; border: 1px solid {input_border} !important; border-radius: 10px !important; padding: 0.7rem !important; }}
+    input:focus, textarea:focus {{ border-color: #6366f1 !important; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15) !important; }}
+    [data-baseweb="select"] > div {{ background: {input_bg} !important; border-color: {input_border} !important; border-radius: 10px !important; }}
+    [data-baseweb="select"] span, [data-baseweb="select"] div {{ color: {text} !important; }}
+    [data-baseweb="tab-list"] {{ background: {panel}; border: 1px solid {border}; border-radius: 14px; padding: 6px; gap: 4px; }}
+    [data-baseweb="tab"] {{ border-radius: 10px; font-weight: 600; color: {muted}; padding: 10px 24px; }}
+    [data-baseweb="tab"][aria-selected="true"] {{ background: {gradient_btn} !important; color: #ffffff !important; }}
+    [data-testid="stFileUploader"] {{ background: {panel}; border: 2px dashed {border}; border-radius: 16px; padding: 24px; transition: border 0.2s ease; }}
+    [data-testid="stFileUploader"]:hover {{ border-color: #6366f1; }}
+    video {{ border-radius: 20px; border: 1px solid {border}; box-shadow: {card_shadow}; }}
+    [data-testid="stAlert"] {{ border-radius: 12px; border: 1px solid {border}; }}
+    [data-testid="stAlert"] * {{ color: {text} !important; }}
+    hr {{ border-color: {border}; margin: 2rem 0; }}
+    @media (max-width: 768px) {{
+        .block-container {{ padding: 1rem 0.75rem 4rem 0.75rem; }}
+        h1 {{ font-size: 1.8rem !important; }}
+        h2 {{ font-size: 1.4rem !important; }}
+        .stButton > button {{ width: 100%; padding: 0.9rem 1rem; font-size: 1rem; }}
+    }}
+    ::-webkit-scrollbar {{ width: 8px; }}
+    ::-webkit-scrollbar-track {{ background: transparent; }}
+    ::-webkit-scrollbar-thumb {{ background: {border}; border-radius: 4px; }}
+    ::-webkit-scrollbar-thumb:hover {{ background: #6366f1; }}
+    #MainMenu, footer {{ visibility: hidden; }}
+    .hero-section {{ text-align: center; padding: 60px 20px 40px 20px; }}
+    .hero-badge {{ display: inline-block; padding: 8px 16px; border-radius: 999px; background: rgba(99, 102, 241, 0.1); border: 1px solid rgba(99, 102, 241, 0.3); color: #818cf8; font-size: 13px; font-weight: 600; letter-spacing: 0.5px; margin-bottom: 24px; }}
+    .hero-title {{ font-size: 64px; font-weight: 900; line-height: 1.1; letter-spacing: -0.03em; margin: 0 0 20px 0; background: {gradient_hero}; -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }}
+    .hero-sub {{ color: {muted}; font-size: 20px; max-width: 680px; margin: 0 auto 32px auto; line-height: 1.6; }}
+    .hero-buttons {{ display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }}
+    .feature-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin: 48px 0; }}
+    @media (max-width: 900px) {{ .feature-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
+    @media (max-width: 600px) {{ .feature-grid {{ grid-template-columns: 1fr; }} }}
+    .feature-card {{ background: {panel}; border: 1px solid {border}; border-radius: 20px; padding: 28px; transition: all 0.3s ease; box-shadow: {card_shadow}; }}
+    .feature-card:hover {{ transform: translateY(-4px); border-color: #6366f1; box-shadow: 0 12px 40px rgba(99, 102, 241, 0.2); }}
+    .feature-icon {{ width: 52px; height: 52px; border-radius: 14px; display: flex; align-items: center; justify-content: center; background: {gradient_btn}; font-size: 24px; margin-bottom: 18px; }}
+    .feature-card h3 {{ font-size: 18px; font-weight: 700; margin: 0 0 8px 0; color: {text}; }}
+    .feature-card p {{ font-size: 14px; color: {muted}; margin: 0; line-height: 1.5; }}
+    .video-demo {{ margin: 48px 0; text-align: center; }}
+    .video-demo h2 {{ font-size: 36px; font-weight: 800; margin-bottom: 16px; color: {text}; }}
+    .video-demo p {{ color: {muted}; font-size: 16px; margin-bottom: 32px; }}
+    .video-placeholder {{ background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%); border-radius: 24px; padding: 80px 40px; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 300px; border: 1px solid {border}; }}
+    .video-play-btn {{ width: 80px; height: 80px; border-radius: 50%; background: {gradient_btn}; display: flex; align-items: center; justify-content: center; font-size: 32px; color: white; margin-bottom: 20px; box-shadow: 0 8px 30px rgba(99, 102, 241, 0.5); }}
+    .video-placeholder p {{ color: #94a3b8; font-size: 16px; }}
+    </style>
+    """, unsafe_allow_html=True)
+
+    st.markdown(
+        f"<script>document.documentElement.setAttribute('data-theme', '{theme_attr}');</script>",
+        unsafe_allow_html=True,
+    )
+UI_TEXT = {
+    "AI Captioner": "AI Captioner",
+    "AI Video Summary": "Përmbledhje AI e videos",
+    "Albanian AI Captioner": "Albanian AI Captioner",
+    "English video -> local Whisper transcript -> Gemini Albanian translation -> edit -> burn-in export": "Video në anglisht -> transkriptim lokal me Whisper -> përkthim në shqip me Gemini -> redaktim -> eksport",
+    "Gemini API key": "Çelësi Gemini API",
+    "Gemini model": "Modeli Gemini",
+    "Whisper model size": "Madhësia e modelit Whisper",
+    "Caption style": "Stili i titrave",
+    "TikTok / Reels (word highlight)": "TikTok / Reels (theksim fjalësh)",
+    "Classic subtitles": "Titra klasikë",
+    "Font": "Fonti",
+    "Text size (% of the shorter video side)": "Madhësia e tekstit (% e anës më të shkurtër të videos)",
+    "UPPERCASE text": "Tekst ME SHKRONJA TË MËDHA",
+    "Highlight colour": "Ngjyra e theksimit",
+    "Position": "Pozicioni",
+    "Burned-in font size": "Madhësia e fontit në video",
+    "Free-tier Gemini data may be used by Google to improve its products. Avoid private videos.": "Google mund të përdorë të dhënat e nivelit falas të Gemini për përmirësimin e produkteve. Shmangni videot private.",
+    "Upload a video (MP4/MOV)": "Ngarko video (MP4/MOV)",
+    "...or paste a video URL (YouTube, TikTok, etc.)": "...ose vendos URL-në e videos (YouTube, TikTok, etj.)",
+    "Generate Albanian subtitles": "Gjenero titrat në shqip",
+    "Provide either an upload or a URL, not both.": "Jep ose një skedar të ngarkuar, ose një URL, jo të dyja.",
+    "Upload a video or enter a URL first.": "Ngarko një video ose vendos fillimisht një URL.",
+    "Missing Gemini API key. Set GEMINI_API_KEY or enter it in the sidebar.": "Mungon çelësi Gemini API. Vendos GEMINI_API_KEY ose shkruaje në panelin anësor.",
+    "Enter a Gemini model name in the sidebar.": "Shkruaj emrin e modelit Gemini në panelin anësor.",
+    "Subtitle editor": "Redaktori i titrave",
+    "Preview & export": "Parapamje dhe eksport",
+    "Save changes": "Ruaj ndryshimet",
+    "Changes saved.": "Ndryshimet u ruajtën.",
+    "Vertical clips (9:16)": "Klipe vertikale (9:16)",
+    "Number of clips": "Numri i klipeve",
+    "Min length (seconds)": "Kohëzgjatja minimale (sekonda)",
+    "Max length (seconds)": "Kohëzgjatja maksimale (sekonda)",
+    "Layout": "Paraqitja",
+    "Find key moments": "Gjej momentet kryesore",
+    "Proposed clips": "Klipet e propozuara",
+    "Use": "Përdor",
+    "Title": "Titulli",
+    "Start cue": "Titri fillestar",
+    "End cue": "Titri përfundimtar",
+    "Render": "Gjenero",
+    "Open clips folder": "Hap dosjen e klipeve",
+    "Preview a clip": "Shiko një klip",
+    "Choose a clip to preview": "Zgjidh një klip për parapamje",
+    "Classic subtitles": "Titra klasikë",
+    "Language": "Gjuha",
+    "Shqip": "Shqip",
+    "English": "English",
+    "FFmpeg/ffprobe not found on PATH. Install FFmpeg and restart the terminal.": "FFmpeg/ffprobe nuk u gjet në PATH. Instalo FFmpeg dhe rinis terminalin.",
+    "AI Video Summary": "Përmbledhje AI e videos",
+    "Create a narrated 3, 4 or 5-minute video summary in Albanian and English.": "Krijo një përmbledhje video me narracion 3, 4 ose 5 minuta në shqip dhe anglisht.",
+    "Source video": "Video burimore",
+    "Upload source video (MP4/MOV)": "Ngarko videon burimore (MP4/MOV)",
+    "Or video URL": "Ose URL e videos",
+    "Target duration": "Kohëzgjatja e synuar",
+    "Output aspect ratio": "Formati i videos",
+    "Generate both summaries": "Gjenero të dyja përmbledhjet",
+    "3 minutes": "3 minuta",
+    "4 minutes": "4 minuta",
+    "5 minutes": "5 minuta",
+    "Landscape 16:9": "Horizontal 16:9",
+    "Portrait 9:16": "Vertikal 9:16",
+    "Summary outputs": "Përmbledhjet e krijuara",
+    "Download Albanian summary": "Shkarko përmbledhjen shqip",
+    "Download English summary": "Shkarko përmbledhjen anglisht",
+    "The maximum length must be larger than the minimum length.": "Kohëzgjatja maksimale duhet të jetë më e madhe se ajo minimale.",
+    "Missing Gemini API key.": "Mungon çelësi Gemini API.",
+    "Asking Gemini to pick the best moments...": "Gemini po zgjedh momentet më të mira...",
+    "The end cue is before the start cue.": "Titri përfundimtar është përpara titrit fillestar.",
+    "Rendering is CPU-heavy: expect each clip to take about as long as it plays, or longer.": "Gjenerimi përdor shumë CPU: mund të zgjasë sa kohëzgjatja e klipit ose më shumë.",
+    "Open clips folder": "Hap dosjen e klipeve",
+    "Preview a clip": "Shiko një klip",
+    "Choose a clip to preview": "Zgjidh një klip për parapamje",
+    "Landscape 16:9": "Horizontal 16:9",
+    "Portrait 9:16": "Vertikal 9:16",
+    "minutes": "minuta",
+    "Zëri shqip / Albanian voice": "Zëri në shqip",
+    "English voice": "Zëri në anglisht",
+    "Use only videos you own or are authorized to process. Video downloads may be restricted by platform terms or copyright.": "Përdor vetëm video që zotëron ose ke autorizim t'i përpunosh. Shkarkimi mund të kufizohet nga kushtet e platformës ose e drejta e autorit.",
+    "Choose exactly one source: upload a video OR enter a URL.": "Zgjidh vetëm një burim: ngarko video OSE vendos URL.",
+    "Both narrated summaries were generated successfully.": "Të dyja përmbledhjet me narracion u krijuan me sukses.",
+    "File saved locally:": "Skedari u ruajt lokalisht:",
+    "1) Find key moments, 2) adjust the proposals, 3) render. Clips use the Albanian text above (click Save changes first if you edited it) and are saved to a folder on this PC.": "1) Gjej momentet kryesore, 2) përshtat propozimet, 3) gjeneroji. Klipet përdorin tekstin shqip më sipër (kliko Ruaj ndryshimet nëse e ke redaktuar) dhe ruhen në një dosje në këtë kompjuter.",
+    "Number of clips": "Numri i klipeve",
+    "Min length (seconds)": "Kohëzgjatja minimale (sekonda)",
+    "Max length (seconds)": "Kohëzgjatja maksimale (sekonda)",
+    "Proposed clips": "Klipet e propozuara",
+    "Use": "Përdor",
+    "Title": "Titulli",
+    "Start cue": "Titri fillestar",
+    "End cue": "Titri përfundimtar",
+    "Opens with: ": "Fillon me: ",
+    "Preview style (first ": "Parapamje e stilit ( ",
+    " s)": " sekondat e para)",
+    "Render ": "Gjenero ",
+    " clip(s)": " klip(e)",
+    "Preview a clip": "Shiko një klip",
+    "Choose a clip to preview": "Zgjidh një klip për parapamje",
+    "Rendering clips...": "Po gjenerohen klipet...",
+    "All clips rendered.": "Të gjitha klipet u gjeneruan.",
+    "The transcription is saved: click Generate again with the same video to retry only the translation.": "Transkriptimi është ruajtur: kliko Gjenero përsëri me të njëjtën video për të provuar vetëm përkthimin.",
+    "Render complete.": "Gjenerimi përfundoi.",
+    "Rendering video with FFmpeg...": "Po gjenerohet video me FFmpeg...",
+    "Rendering preview with FFmpeg...": "Po gjenerohet parapamja me FFmpeg...",
+    "The source video is ": "Video burimore është ",
+    " MB, so the in-page player is turned off to save memory.": " MB, ndaj player-i në faqe çaktivizohet për të kursyer memorien.",
+    "The exported file is ": "Skedari i eksportuar është ",
+    " MB; too large for a browser download. It is here: ": " MB; shumë i madh për shkarkim nga shfletuesi. Gjendet këtu: ",
+    "This clip is longer than ": "Ky klip është më i gjatë se ",
+    " seconds.": " sekonda.",
+    "The end cue is before the start cue.": "Titri përfundimtar është përpara titrit fillestar.",
+    "Missing Gemini API key. Set GEMINI_API_KEY or enter it in the sidebar.": "Mungon çelësi Gemini API. Vendos GEMINI_API_KEY ose shkruaje në panelin anësor.",
+    "Enter a Gemini model name in the sidebar.": "Shkruaj emrin e modelit Gemini në panelin anësor.",
+    "Provide either an upload or a URL, not both.": "Jep ose një skedar të ngarkuar, ose një URL, jo të dyja.",
+    "Upload a video or enter a URL first.": "Ngarko një video ose vendos fillimisht një URL.",
+    "The maximum length must be larger than the minimum length.": "Kohëzgjatja maksimale duhet të jetë më e madhe se ajo minimale.",
+    "Unexpected error: ": "Gabim i papritur: ",
+    "Preview style": "Parapamje e stilit",
+    "Export full video with burned-in captions": "Eksporto videon e plotë me titrat e integruar",
+    "Download MP4 with Albanian captions": "Shkarko MP4 me titra shqip",
+    "Gemini API key loaded from environment.": "Çelësi Gemini API u lexua nga variablat e mjedisit.",
+    "From Google AI Studio.": "Nga Google AI Studio.",
+    "Cue ": "Titër ",
+    "Classic subtitles": "Titra klasikë",
+    "Center": "Qendër",
+    "Lower-middle": "Poshtë në mes",
+    "Lower-middle": "Poshtë në mes",
+    "Yellow": "E verdhë",
+    "Green": "Jeshile",
+    "Cyan": "Cian",
+    "Pink": "Rozë",
+    "Orange": "Portokalli",
+    "Impact": "Impact",
+    "Arial Black": "Arial Black",
+    "Arial Bold": "Arial Bold",
+    "Language / Gjuha": "Gjuha / Language",
+    "Rendering clips...": "Po gjenerohen klipet...",
+    "Rendering clips": "Po gjenerohen klipet",
+    "All clips rendered.": "Të gjitha klipet u gjeneruan.",
+    "The player shows plain captions. The TikTok/Reels style only appears after rendering.": "Player-i shfaq titrat e thjeshtë. Stili TikTok/Reels shfaqet vetëm pas gjenerimit.",
+    "Enable captions with the CC button in the player. MOV files may not preview in every browser; export still works.": "Aktivizo titrat me butonin CC në player. Skedarët MOV mund të mos shfaqen në çdo shfletues; eksporti funksionon gjithsesi.",
+    "Click **Save changes** in the editor before previewing or exporting.": "Kliko **Ruaj ndryshimet** në redaktues përpara parapamjes ose eksportit.",
+    "Export full video with burned-in captions": "Eksporto videon e plotë me titrat e integruar",
+    "Download MP4 with Albanian captions": "Shkarko MP4 me titra shqip",
+    "Find key moments": "Gjej momentet kryesore",
+    "Crop position (0 = left edge, 100 = right edge)": "Pozicioni i prerjes (0 = skaji majtas, 100 = skaji djathtas)",
+    "Proposed clips": "Klipet e propozuara",
+    "Start cue": "Titri fillestar",
+    "End cue": "Titri përfundimtar",
+    "Opens with: ": "Fillon me: ",
+    "Rendering clips...": "Po gjenerohen klipet...",
+    "Saved ": "U ruajtën ",
+    "clip(s) in: ": " klip(e) në: ",
+    "Reusing the saved transcription of this video (skipping download and transcription).": "Po ripërdoret transkriptimi i ruajtur i kësaj videoje (pa shkarkim dhe transkriptim të ri).",
+    "Downloading video with yt-dlp...": "Po shkarkohet video me yt-dlp...",
+    "Extracting audio...": "Po nxirret audio...",
+    "Transcribing English speech locally...": "Po transkriptohet lokalisht të folurit në anglisht...",
+    "Translating to Albanian with Gemini...": "Po përkthehet në shqip me Gemini...",
+    "Unexpected error: ": "Gabim i papritur: ",
+    "Upload source video (MP4/MOV)": "Ngarko videon burimore (MP4/MOV)",
+    "Or video URL": "Ose URL e videos",
+    "Target duration": "Kohëzgjatja e synuar",
+    "Output aspect ratio": "Formati i videos",
+    "Generate both summaries": "Gjenero të dyja përmbledhjet",
+    "Gemini is preparing both narration scripts and selecting footage...": "Gemini po përgatit të dy skenarët e narracionit dhe po zgjedh pamjet...",
+    "Generating Albanian narration and video...": "Po gjenerohet narracioni dhe videoja në shqip...",
+    "Albanian summary complete...": "Përmbledhja shqip përfundoi...",
+    "English summary complete...": "Përmbledhja anglisht përfundoi...",
+    "Transcribing source video locally with Whisper...": "Po transkriptohet lokalisht videoja burimore me Whisper...",
+    "Transcribing source video...": "Po transkriptohet videoja burimore...",
+    "Gemini quota or rate limit exceeded (free-tier limits). Wait a few minutes and retry.": "Është tejkaluar kuota ose kufiri i kërkesave të Gemini (niveli falas). Prit disa minuta dhe provo përsëri.",
+    "Gemini rejected the request. Check the API key, and whether the free tier is available in your region.": "Gemini refuzoi kërkesën. Kontrollo çelësin API dhe nëse niveli falas është i disponueshëm në rajonin tënd.",
+    "Gemini model not found. Change the model name in the sidebar.": "Modeli Gemini nuk u gjet. Ndrysho emrin e modelit në panelin anësor.",
+    "min": "min",
+    "minutes": "minuta",
+    "Rendering clips...": "Po gjenerohen klipet...",
+    "Render complete.": "Gjenerimi përfundoi.",
+    "All clips rendered.": "Të gjitha klipet u gjeneruan.",
+    "The transcription is saved: click Generate again with the same video to retry only the translation.": "Transkriptimi është ruajtur: kliko Gjenero përsëri me të njëjtën video për të provuar vetëm përkthimin.",
+    "The maximum length must be larger than the minimum length.": "Kohëzgjatja maksimale duhet të jetë më e madhe se ajo minimale.",
+    "Use only videos you own or are authorized to process. Video downloads may be restricted by platform terms or copyright.": "Përdor vetëm video që zotëron ose ke autorizim t'i përpunosh. Shkarkimi mund të kufizohet nga kushtet e platformës ose e drejta e autorit.",
+    "Choose exactly one source: upload a video OR enter a URL.": "Zgjidh vetëm një burim: ngarko video OSE vendos URL.",
+    "Both narrated summaries were generated successfully.": "Të dyja përmbledhjet me narracion u krijuan me sukses.",
+    "Language / Gjuha": "Gjuha / Language",
+    "Zëri shqip / Albanian voice": "Zëri në shqip",
+    "English voice": "Zëri në anglisht",
+    "The source video is ": "Video burimore është ",
+    " MB, so the in-page player is turned off to save memory.": " MB, ndaj player-i në faqe çaktivizohet për të kursyer memorien.",
+    "The exported file is ": "Skedari i eksportuar është ",
+    " MB; too large for a browser download. It is here: ": " MB; shumë i madh për shkarkim nga shfletuesi. Gjendet këtu: ",
+    "This clip is longer than ": "Ky klip është më i gjatë se ",
+    " seconds.": " sekonda.",
+    "Unexpected error: ": "Gabim i papritur: ",
+
+    "Blurred background (whole frame visible)": "Sfond i turbullt (e gjithë pamja duket)",
+    "Center crop (fills the screen)": "Prerje në qendër (mbush ekranin)",
+    "Lower-middle": "Poshtë në mes",
+    "Center": "Në qendër",
+    "Yellow": "E verdhë",
+    "Green": "Jeshile",
+    "Cyan": "Cian",
+    "Pink": "Rozë",
+    "Orange": "Portokalli",
+    "Preview style (first": "Parapamje e stilit (sekondat e para",
+    "Proposed clips": "Klipet e propozuara",
+    " (edit the title or the start/end cue numbers, untick to skip)": " (redakto titullin ose numrat e titrave fillestarë/përfundimtarë; hiq shenjën për ta anashkaluar)",
+    "Number of clips": "Numri i klipeve",
+    "Min length (seconds)": "Kohëzgjatja minimale (sekonda)",
+    "Max length (seconds)": "Kohëzgjatja maksimale (sekonda)",
+    "Rendering is CPU-heavy: expect each clip to take about as long as it plays, or longer.": "Gjenerimi përdor shumë CPU: mund të zgjasë sa kohëzgjatja e klipit ose më shumë.",
+    "Saved ": "U ruajtën ",
+    " clip(s) in: ": " klip(e) në: ",
+    "Open clips folder": "Hap dosjen e klipeve",
+    "Preview a clip": "Shiko një klip",
+    "Choose a clip to preview": "Zgjidh një klip për parapamje",
+    "Crop position (0 = left edge, 100 = right edge)": "Pozicioni i prerjes (0 = skaji majtas, 100 = skaji djathtas)",
+    "The player shows plain captions. The TikTok/Reels style only appears after rendering.": "Player-i shfaq titrat e thjeshtë. Stili TikTok/Reels shfaqet vetëm pas gjenerimit.",
+    "Enable captions with the CC button in the player. MOV files may not preview in every browser; export still works.": "Aktivizo titrat me butonin CC në player. Skedarët MOV mund të mos shfaqen në çdo shfletues; eksporti funksionon gjithsesi.",
+    "Click **Save changes** in the editor before previewing or exporting.": "Kliko **Ruaj ndryshimet** në redaktues përpara parapamjes ose eksportit.",
+    "Export full video with burned-in captions": "Eksporto videon e plotë me titrat e integruar",
+    "Download MP4 with Albanian captions": "Shkarko MP4 me titra shqip",
+    "Upload source video (MP4/MOV)": "Ngarko videon burimore (MP4/MOV)",
+    "Or video URL": "Ose URL e videos",
+    "Target duration": "Kohëzgjatja e synuar",
+    "Output aspect ratio": "Formati i videos",
+    "Generate both summaries": "Gjenero të dyja përmbledhjet",
+    "Summary outputs": "Përmbledhjet e krijuara",
+    "Download Albanian summary": "Shkarko përmbledhjen shqip",
+    "Download English summary": "Shkarko përmbledhjen anglisht",
+
+}
+
+def T(value: str) -> str:
+    """Translate a UI string using the current session language."""
+    if st.session_state.get("ui_language", "sq") == "en":
+        return value
+    if value in UI_TEXT:
+        return UI_TEXT[value]
+    if value.startswith("The source video is ") and " MB, so the in-page player is turned off to save memory." in value:
+        middle = value[len("The source video is "):].split(" MB, so the in-page player is turned off to save memory.", 1)[0]
+        return f"Video burimore është {middle} MB, ndaj player-i në faqe çaktivizohet për të kursyer memorien."
+    if value.startswith("The exported file is ") and " MB; too large for a browser download. It is here: " in value:
+        middle = value[len("The exported file is "):].split(" MB; too large for a browser download. It is here: ", 1)
+        return f"Skedari i eksportuar është {middle[0]} MB; shumë i madh për shkarkim nga shfletuesi. Gjendet këtu: {middle[1]}"
+    if value.startswith("This clip is longer than ") and value.endswith(" seconds."):
+        middle = value[len("This clip is longer than "):-len(" seconds.")]
+        return f"Ky klip është më i gjatë se {middle} sekonda."
+    # Prefix translations cover messages that include dynamic numbers or paths.
+    prefixes = (
+        ("The source video is ", "Video burimore është "),
+        ("The exported file is ", "Skedari i eksportuar është "),
+        ("This clip is longer than ", "Ky klip është më i gjatë se "),
+        ("Unexpected error: ", "Gabim i papritur: "),
+        ("Rendering ", "Po gjenerohet "),
+        ("Transcribing English speech locally...", "Po transkriptohet lokalisht të folurit në anglisht..."),
+        ("Translating to Albanian with Gemini...", "Po përkthehet në shqip me Gemini..."),
+        ("Transcribing source video...", "Po transkriptohet videoja burimore..."),
+    )
+    for source, target in prefixes:
+        if value.startswith(source):
+            return target + value[len(source):]
+    return value
+
+
+# --------------------------------------------------------------------------- #
+# Data model + SRT building
+# --------------------------------------------------------------------------- #
+@dataclass
+class Cue:
+    index: int
+    start: str  # "HH:MM:SS,mmm"
+    end: str
+    en: str     # original English (read-only reference)
+    text: str   # editable Albanian
+    t0: float = 0.0                              # cue start, seconds
+    t1: float = 0.0                              # cue end, seconds
+    wt: list = field(default_factory=list)       # start time of each English word, seconds
+
+
+@dataclass
+class TikTokStyle:
+    font: str
+    size_pct: float
+    uppercase: bool
+    color: str
+    position: str
+
+
+def format_ts(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000)))
+    h, rem = divmod(ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def build_srt(cues: list[Cue], wrap: bool = True) -> str:
+    out: list[str] = []
+    n = 0
+    for c in cues:
+        text = c.text.strip()
+        if not text:
+            continue
+        if wrap:
+            text = "\n".join(
+                textwrap.fill(line, BURN_IN_LINE_WIDTH) for line in text.splitlines() if line.strip()
+            )
+        n += 1
+        out.append(f"{n}\n{c.start} --> {c.end}\n{text}\n")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- #
+# TikTok / Reels style: ASS captions, one event per highlighted word
+# --------------------------------------------------------------------------- #
+def format_ass_time(cs: int) -> str:
+    cs = max(0, cs)
+    h, rem = divmod(cs, 360_000)
+    m, rem = divmod(rem, 6_000)
+    s, c = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+
+def clean_ass_word(word: str, uppercase: bool) -> str:
+    word = re.sub(r"[{}\\]", "", word).strip()
+    return word.upper() if uppercase else word
+
+
+def albanian_word_times(cue: Cue, n: int) -> list[float]:
+    """Estimate start times for n Albanian words from the English word start times."""
+    ws = list(cue.wt) or [cue.t0]
+    m = len(ws)
+    starts: list[float] = []
+    for i in range(n):
+        p = i * m / n
+        lo = min(int(p), m - 1)
+        frac = p - lo
+        a = ws[lo]
+        b = ws[lo + 1] if lo + 1 < m else cue.t1
+        starts.append(a + frac * max(0.0, b - a))
+    return starts
+
+
+def make_measure(font_file: Path | None, font_label: str, size: int) -> Callable[[str], float]:
+    """Return a function that estimates the rendered pixel width of a text."""
+    try:
+        from PIL import ImageFont
+
+        if font_file is not None and font_file.exists():
+            big = ImageFont.truetype(str(font_file), 1000)
+            ascent, descent = big.getmetrics()
+            # libass sizes fonts so that (ascent + descent) equals the ASS font size
+            ratio = 1000.0 / max(1, ascent + descent)
+            fnt = ImageFont.truetype(str(font_file), max(1, round(size * ratio)))
+            return lambda text: float(fnt.getlength(text))
+    except Exception:  # Pillow missing or font unreadable: fall back to an estimate
+        log.warning("Could not measure text with the font file; using a rough estimate.")
+    factor = FALLBACK_WIDTH_FACTOR.get(font_label, 0.65)
+    return lambda text: len(text) * size * factor
+
+
+def group_words(words: list[str], measure: Callable[[str], float], max_width: float) -> list[list[int]]:
+    """Group words so that every group fits on ONE line."""
+    groups: list[list[int]] = []
+    cur: list[int] = []
+    for i in range(len(words)):
+        candidate = " ".join(words[j] for j in cur + [i])
+        if cur and (len(cur) >= MAX_GROUP_WORDS or measure(candidate) > max_width):
+            groups.append(cur)
+            cur = []
+        cur.append(i)
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def build_readable_ass(
+    cues: list[Cue],
+    width: int,
+    height: int,
+    style: TikTokStyle,
+    font_file: Path | None = None,
+    bottom_margin_frac: float = 0.30,
+) -> str:
+    """
+    Fixed-font subtitles with exactly two visual rows.
+
+    Standard layout: 3 + 3 words.
+    Compact layout: 2 + 2 words.
+
+    Odd word counts are handled by visually binding a
+    neighboring pair with a non-breaking space.
+    """
+
+    fontname, _, bold = FONT_CHOICES[style.font]
+
+    # Fixed font size for the complete video.
+    size = max(
+        12,
+        round(min(width, height) * style.size_pct / 100)
+    )
+
+    outline = max(2, round(size * 0.09))
+    margin_lr = round(width * 0.07)
+
+    if style.position == "Center":
+        align, margin_v = 5, 0
+        pos_tag = "{\\an5\\pos(%d,%d)}" % (
+            width // 2, height // 2
+        )
+    else:
+        align, margin_v = 2, round(height * bottom_margin_frac)
+        pos_tag = "{\\an2\\pos(%d,%d)}" % (
+            width // 2, height - margin_v
+        )
+
+    caption_colour = HIGHLIGHT_COLORS[style.color]
+
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {width}",
+        f"PlayResY: {height}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Tik,{fontname},{size},&H00{caption_colour},"
+        f"&H00{caption_colour},&H00000000,&H80000000,{bold},0,0,0,"
+        f"100,100,0,0,1,{outline},0,{align},{margin_lr},"
+        f"{margin_lr},{margin_v},1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
+        "MarginV, Effect, Text",
+    ]
+
+    # -----------------------------------------------------
+    # 1. Create Albanian word tokens with estimated timing.
+    # -----------------------------------------------------
+
+    tokens = []
+
+    for cue in cues:
+        words = [
+            clean_ass_word(word, style.uppercase)
+            for word in cue.text.split()
+        ]
+        words = [word for word in words if word]
+
+        if not words:
+            continue
+
+        cue_start = max(0.0, float(cue.t0))
+        cue_end = max(float(cue.t1), cue_start + 0.20)
+
+        starts = albanian_word_times(cue, len(words))
+
+        normalized = []
+        previous = cue_start
+
+        for value in starts:
+            value = max(cue_start, min(float(value), cue_end))
+            value = max(previous, value)
+            normalized.append(value)
+            previous = value
+
+        for i, word in enumerate(words):
+            word_start = normalized[i]
+
+            if i + 1 < len(normalized):
+                word_end = normalized[i + 1]
+            else:
+                word_end = cue_end
+
+            word_end = max(word_start + 0.05, word_end)
+
+            tokens.append([
+                word_start,
+                word_end,
+                word,
+            ])
+
+    tokens.sort(key=lambda item: item[0])
+
+    # -----------------------------------------------------
+    # 2. Split into continuous speech runs.
+    #    Do not combine captions across long silences.
+    # -----------------------------------------------------
+
+    runs = []
+    current_run = []
+    max_speech_gap = 1.8
+
+    for token in tokens:
+        if current_run:
+            gap = token[0] - current_run[-1][1]
+
+            if gap > max_speech_gap:
+                runs.append(current_run)
+                current_run = []
+
+        current_run.append(token)
+
+    if current_run:
+        runs.append(current_run)
+
+    # -----------------------------------------------------
+    # 3. Make odd runs even without deleting any words.
+    #
+    #    Example:
+    #    "I want to go home" becomes
+    #    "I want" + "to<NBSP>go" + "home"
+    #    where the paired words stay visually together.
+    # -----------------------------------------------------
+
+    prepared_runs = []
+
+    for run in runs:
+        run = [list(token) for token in run]
+
+        if len(run) % 2 == 1 and len(run) >= 5:
+            best_index = None
+            best_score = None
+
+            for i in range(len(run) - 1):
+                gap = max(0.0, run[i + 1][0] - run[i][1])
+                char_count = len(run[i][2]) + len(run[i + 1][2])
+
+                score = (
+                    gap,
+                    char_count,
+                )
+
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_index = i
+
+            if best_index is not None:
+                i = best_index
+
+                merged = [
+                    run[i][0],
+                    run[i + 1][1],
+                    run[i][2] + "\u00a0" + run[i + 1][2],
+                ]
+
+                run[i:i + 2] = [merged]
+
+        prepared_runs.append(run)
+
+    # -----------------------------------------------------
+    # 4. Partition into groups of 4 or 6 visual units.
+    #
+    #    6 units = 3 + 3
+    #    4 units = 2 + 2
+    #
+    #    Prefer groups of 6 when possible.
+    # -----------------------------------------------------
+
+    groups = []
+
+    def partition_size(count: int) -> list[int] | None:
+        if count < 4 or count % 2 != 0:
+            return None
+
+        result = []
+        remaining = count
+
+        while remaining > 0:
+            if remaining >= 6 and (remaining - 6 == 0 or remaining - 6 >= 4):
+                result.append(6)
+                remaining -= 6
+            elif remaining >= 4:
+                result.append(4)
+                remaining -= 4
+            else:
+                return None
+
+        return result
+
+    for run in prepared_runs:
+        sizes = partition_size(len(run))
+
+        if sizes is None:
+            # A run with fewer than four usable visual units
+            # cannot form two rows of at least two units.
+            continue
+
+        position = 0
+
+        for group_size in sizes:
+            group = run[position:position + group_size]
+            position += group_size
+
+            if len(group) in (4, 6):
+                groups.append(group)
+
+    # -----------------------------------------------------
+    # 5. Render each group as exactly two rows.
+    # -----------------------------------------------------
+
+    for index, group in enumerate(groups):
+        if len(group) == 6:
+            first_row = " ".join(item[2] for item in group[:3])
+            second_row = " ".join(item[2] for item in group[3:])
+
+        elif len(group) == 4:
+            first_row = " ".join(item[2] for item in group[:2])
+            second_row = " ".join(item[2] for item in group[2:])
+
+        else:
+            continue
+
+        group_start = max(0.0, group[0][0])
+        group_end = max(group[-1][1], group_start + 0.35)
+
+        # Avoid overlapping consecutive caption events.
+        if index + 1 < len(groups):
+            next_start = groups[index + 1][0][0]
+
+            if next_start > group_start:
+                group_end = min(group_end, next_start)
+
+        group_end = max(group_end, group_start + 0.10)
+
+        start_cs = int(round(group_start * 100))
+        end_cs = max(
+            start_cs + 10,
+            int(round(group_end * 100))
+        )
+
+        caption_text = (
+            pos_tag
+            + first_row
+            + r"\N"
+            + second_row
+        )
+
+        lines.append(
+            "Dialogue: 0,%s,%s,Tik,,0,0,0,,%s"
+            % (
+                format_ass_time(start_cs),
+                format_ass_time(end_cs),
+                caption_text,
+            )
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+
+
+def build_ass(
+    cues: list[Cue],
+    width: int,
+    height: int,
+    style: TikTokStyle,
+    font_file: Path | None = None,
+    bottom_margin_frac: float = 0.30,
+    min_word_step: float = 0.0,
+) -> str:
+    fontname, _, bold = FONT_CHOICES[style.font]
+    size = max(12, round(min(width, height) * style.size_pct / 100))
+    outline = max(2, round(size * 0.09))
+    margin_lr = round(width * 0.07)
+    max_text_width = (width - 2 * margin_lr) * 0.92 - 2 * outline
+    measure = make_measure(font_file, style.font, size)
+
+    # Every event gets an explicit \pos: libass never stacks/shifts events that have one.
+    if style.position == "Center":
+        align, margin_v = 5, 0
+        pos_tag = "{\\an5\\pos(%d,%d)}" % (width // 2, height // 2)
+    else:
+        align, margin_v = 2, round(height * bottom_margin_frac)
+        pos_tag = "{\\an2\\pos(%d,%d)}" % (width // 2, height - margin_v)
+    hl = HIGHLIGHT_COLORS[style.color]
+
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {width}",
+        f"PlayResY: {height}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Tik,{fontname},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,"
+        f"{bold},0,0,0,100,100,0,0,1,{outline},0,{align},{margin_lr},{margin_lr},{margin_v},1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    events: list[tuple[int, int, str]] = []
+    for cue in cues:
+        words = [clean_ass_word(w, style.uppercase) for w in cue.text.split()]
+        words = [w for w in words if w]
+        if not words:
+            continue
+        n = len(words)
+        starts = albanian_word_times(cue, n)
+
+        # Summary-only readability adjustment:
+        # keep word highlights readable without exceeding the caption interval.
+        if min_word_step > 0 and n > 1 and cue.t1 > cue.t0:
+            available = cue.t1 - cue.t0
+            step = min(min_word_step, available / (n - 1))
+
+            for i in range(1, n):
+                lower = starts[i - 1] + step
+                upper = cue.t1 - (n - 1 - i) * step
+                starts[i] = min(max(starts[i], lower), upper)
+
+        ends = starts[1:] + [max(cue.t1, starts[-1] + 0.25)]
+        for group in group_words(words, measure, max_text_width):
+            for i in group:
+                parts = []
+                for j in group:
+                    if j == i:
+                        parts.append("{\\1c&H" + hl + "&}" + words[j] + "{\\1c&HFFFFFF&}")
+                    else:
+                        parts.append(words[j])
+                s_cs = int(round(starts[i] * 100))
+                e_cs = max(int(round(ends[i] * 100)), s_cs + 3)
+                events.append((s_cs, e_cs, pos_tag + " ".join(parts)))
+
+    # No two events may overlap in time: clip every event at the start of the next one.
+    events.sort(key=lambda e: e[0])
+    for k, (s_cs, e_cs, text) in enumerate(events):
+        if k + 1 < len(events):
+            e_cs = min(e_cs, events[k + 1][0])
+        if e_cs - s_cs < 2:
+            continue
+        lines.append(
+            "Dialogue: 0,%s,%s,Tik,,0,0,0,,%s" % (format_ass_time(s_cs), format_ass_time(e_cs), text)
+        )
+    return "\n".join(lines) + "\n"
+
+
+def prepare_font(workdir: Path, font_label: str) -> Path | None:
+    """Copy the chosen Windows font next to the ASS file so FFmpeg/libass can find it."""
+    _, filename, _ = FONT_CHOICES[font_label]
+    src = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / filename
+    if not src.exists():
+        return None
+    dest = workdir / filename
+    shutil.copy2(src, dest)
+    return dest
+
+
+# --------------------------------------------------------------------------- #
+# Temp directory handling
+# --------------------------------------------------------------------------- #
+def new_workdir() -> Path:
+    """Create a fresh per-job temp dir; remove the previous one. Also cleaned at process exit."""
+    old = st.session_state.get("workdir")
+    if old:
+        shutil.rmtree(old, ignore_errors=True)
+    path = tempfile.mkdtemp(prefix="sq_captioner_")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    st.session_state.workdir = path
+    return Path(path)
+
+
+# --------------------------------------------------------------------------- #
+# FFmpeg / yt-dlp helpers
+# --------------------------------------------------------------------------- #
+def run_checked(cmd: list[str], what: str) -> str:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except FileNotFoundError as e:
+        raise RuntimeError(f"{what}: executable not found ({cmd[0]}).") from e
+    if proc.returncode != 0:
+        tail = "\n".join(proc.stderr.strip().splitlines()[-8:])
+        raise RuntimeError(f"{what} failed:\n{tail}")
+    return proc.stdout
+
+
+def probe_duration(path: Path) -> float:
+    out = run_checked(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        "Reading video duration",
+    )
+    try:
+        return float(out.strip())
+    except ValueError:
+        return 0.0
+
+
+def probe_display_size(path: Path) -> tuple[int, int]:
+    """Width and height as displayed (rotation metadata applied)."""
+    out = run_checked(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", str(path)],
+        "Reading video size",
+    )
+    try:
+        info = json.loads(out)["streams"][0]
+        width, height = int(info["width"]), int(info["height"])
+    except (KeyError, IndexError, ValueError, TypeError) as e:
+        raise RuntimeError("Could not read the video size (is there a video stream?).") from e
+    rotation = 0
+    try:
+        rotation = int(float((info.get("tags") or {}).get("rotate", 0)))
+    except (ValueError, TypeError):
+        pass
+    for side in info.get("side_data_list") or []:
+        if "rotation" in side:
+            try:
+                rotation = int(float(side["rotation"]))
+            except (ValueError, TypeError):
+                pass
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+    return width, height
+
+
+def extract_audio(video: Path, workdir: Path) -> Path:
+    audio = workdir / "audio.wav"
+    run_checked(
+        ["ffmpeg", "-y", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
+         "-c:a", "pcm_s16le", str(audio)],
+        "Audio extraction",
+    )
+    if not audio.exists() or audio.stat().st_size < 1024:
+        raise RuntimeError("Audio extraction produced no output. Does the video have an audio track?")
+    return audio
+
+
+def load_audio_array(path: Path):
+    """Read the 16 kHz mono 16-bit WAV as float32 samples (bypasses PyAV decoding)."""
+    import numpy as np
+
+    with wave.open(str(path), "rb") as wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2 or wf.getframerate() != 16000:
+            raise RuntimeError("Unexpected audio format after extraction (expected 16 kHz mono 16-bit).")
+        frames = wf.readframes(wf.getnframes())
+    return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def download_video(url: str, workdir: Path) -> Path:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Please enter a valid http(s) URL.")
+    opts = {
+        "outtmpl": str(workdir / "source.%(ext)s"),
+        "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except yt_dlp.utils.DownloadError as e:
+        raise RuntimeError(
+            f"Could not download the video. Check the URL, or update yt-dlp (`pip install -U yt-dlp`).\nDetails: {e}"
+        ) from e
+    candidates = [p for p in workdir.glob("source.*") if p.suffix not in (".part", ".ytdl")]
+    if not candidates:
+        raise RuntimeError("Download finished but no video file was found.")
+    candidates.sort(key=lambda p: (p.suffix != ".mp4", -p.stat().st_size))
+    return candidates[0]
+
+
+def burn_subtitles(
+    video: Path,
+    cues: list[Cue],
+    workdir: Path,
+    style: TikTokStyle | None,
+    classic_font_size: int,
+    on_progress: Callable[[float], None],
+    preview: bool = False,
+) -> tuple[Path, str]:
+    """Burn captions into the video. style=None -> classic subtitles. Returns (path, note)."""
+    note = ""
+    scale = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+    if style is None:
+        srt_text = build_srt(cues, wrap=True)
+        if not srt_text.strip():
+            raise ValueError("There are no non-empty subtitles to burn in.")
+        (workdir / "subs.srt").write_text(srt_text, encoding="utf-8")
+        classic_style = (
+            f"FontName=Arial,FontSize={classic_font_size},PrimaryColour=&H00FFFFFF,"
+            "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=30"
+        )
+        # Relative filename + cwd=workdir avoids Windows drive-letter/colon escaping problems.
+        vf = f"{scale},subtitles=subs.srt:charenc=UTF-8:force_style='{classic_style}'"
+    else:
+        width, height = probe_display_size(video)
+        font_file = prepare_font(workdir, style.font)
+        if font_file is None:
+            note = (
+                f"The font file for '{style.font}' was not found in the Windows Fonts folder, "
+                "so FFmpeg used a fallback font."
+            )
+        ass_text = build_readable_ass(cues, width, height, style, font_file)
+        if "Dialogue:" not in ass_text:
+            raise ValueError("There are no non-empty subtitles to burn in.")
+        (workdir / "captions.ass").write_text(ass_text, encoding="utf-8")
+        vf = f"{scale},ass=captions.ass:fontsdir=."
+
+    out = workdir / ("preview.mp4" if preview else "captioned.mp4")
+    if out.exists():
+        out.unlink()
+    log_path = workdir / "ffmpeg.log"
+    duration = probe_duration(video)
+    if preview and duration > 0:
+        duration = min(duration, float(PREVIEW_SECONDS))
+
+    cmd = ["ffmpeg", "-y", "-i", str(video)]
+    if preview:
+        cmd += ["-t", str(PREVIEW_SECONDS)]
+    cmd += [
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+        "-progress", "pipe:1", "-nostats", str(out),
+    ]
+    with open(log_path, "w", encoding="utf-8") as logf:
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=logf,
+                text=True, encoding="utf-8", errors="replace",
+            )
+        except FileNotFoundError as e:
+            raise RuntimeError("ffmpeg executable not found.") from e
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line.startswith("out_time_ms=") and duration > 0:
+                try:
+                    seconds = int(line.split("=", 1)[1]) / 1_000_000  # value is in microseconds
+                    on_progress(max(0.0, min(seconds / duration, 1.0)))
+                except ValueError:
+                    pass
+        proc.wait()
+    if proc.returncode != 0 or not out.exists():
+        tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-10:])
+        raise RuntimeError(
+            "FFmpeg failed while burning subtitles. Your build may lack libass "
+            f"(the 'subtitles'/'ass' filters).\n{tail}"
+        )
+    return out, note
+
+
+# --------------------------------------------------------------------------- #
+# Vertical clips: selection, layout and rendering
+# --------------------------------------------------------------------------- #
+def slugify(text: str) -> str:
+    ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", ascii_text).strip("-").lower()[:40]
+    return slug or "clip"
+
+
+_SENTENCE_END_RE = re.compile(r"[.!?…][\"'’”\)\]]*$")
+
+
+def _cue_ends_complete_sentence(cue: Cue) -> bool:
+    """Check both source and translated text for a clear sentence ending."""
+    # English is the source speech transcript, so its punctuation is authoritative.
+    # Use Albanian only as a fallback if the source text is unavailable.
+    source = (cue.en or "").strip()
+    translated = (cue.text or "").strip()
+    if source:
+        return bool(_SENTENCE_END_RE.search(source))
+    return bool(_SENTENCE_END_RE.search(translated))
+
+
+def expand_to_semantic_boundaries(
+    cues: list[Cue], start_id: int, end_id: int, max_seconds: float = MAX_CLIP_SECONDS
+) -> tuple[int, int]:
+    """Expand proposed cue IDs so the edit does not begin/end mid-sentence."""
+    pos = {c.index: i for i, c in enumerate(cues)}
+    if start_id not in pos or end_id not in pos:
+        raise ValueError("The selected clip refers to a cue that does not exist.")
+    s, e = pos[start_id], pos[end_id]
+    if e < s:
+        raise ValueError("The clip end is before its start.")
+
+    # If the previous cue is an unfinished fragment, include it as context.
+    while s > 0 and not _cue_ends_complete_sentence(cues[s - 1]):
+        s -= 1
+
+    # Carry the ending forward until the current sentence/thought is closed.
+    while e < len(cues) - 1 and not _cue_ends_complete_sentence(cues[e]):
+        e += 1
+
+    duration = cues[e].t1 - cues[s].t0
+    if duration > max_seconds:
+        raise ValueError(
+            f"The complete thought needs {duration:.1f}s, exceeding the {max_seconds:.0f}s limit. "
+            "Choose a different moment or allow a longer maximum clip length."
+        )
+    return cues[s].index, cues[e].index
+
+
+def normalize_clips(
+    items: list, cues: list[Cue], n_clips: int, min_s: float, max_s: float
+) -> list[dict]:
+    """Validate proposals and expand their boundaries to complete spoken thoughts."""
+    pos = {c.index: p for p, c in enumerate(cues)}
+    plan: list[dict] = []
+    for it in items:
+        try:
+            raw_start, raw_end = int(it["start_id"]), int(it["end_id"])
+            if raw_start not in pos or raw_end not in pos:
+                continue
+            if pos[raw_end] < pos[raw_start]:
+                raw_start, raw_end = raw_end, raw_start
+            start_id, end_id = expand_to_semantic_boundaries(cues, raw_start, raw_end, max_s)
+            s, e = pos[start_id], pos[end_id]
+        except (KeyError, ValueError, TypeError):
+            continue
+
+        duration = cues[e].t1 - cues[s].t0
+        if duration < min_s * 0.75 or duration > max_s:
+            continue
+        plan.append({
+            "title": str(it.get("title") or "Clip").strip()[:80],
+            "reason": str(it.get("reason") or "").strip(),
+            "start_id": start_id,
+            "end_id": end_id,
+        })
+
+    # Sort chronologically and remove overlaps after semantic expansion.
+    plan.sort(key=lambda d: d["start_id"])
+    out: list[dict] = []
+    last_end = 0
+    for d in plan:
+        if d["start_id"] <= last_end:
+            continue
+        out.append(d)
+        last_end = d["end_id"]
+    return out[:n_clips]
+
+
+def select_clips(
+    client: genai.Client, model: str, cues: list[Cue], n_clips: int, min_s: float, max_s: float
+) -> list[dict]:
+    payload = {
+        "target_clips": n_clips,
+        "min_seconds": min_s,
+        "max_seconds": max_s,
+        "cues": [
+            {
+                "id": c.index,
+                "start": round(c.t0, 1),
+                "end": round(c.t1, 1),
+                "en": " ".join(c.en.split()),
+                "sq": " ".join(c.text.split()),
+            }
+            for c in cues
+        ],
+    }
+    contents = json.dumps(payload, ensure_ascii=False)
+    last_err: Exception | None = None
+    for _ in range(3):
+        raw = _generate_json(client, model, CLIP_SYSTEM_PROMPT, contents)
+        try:
+            data = _parse_json(raw)
+            items = data["clips"] if isinstance(data, dict) else data
+            plan = normalize_clips(items, cues, n_clips, min_s, max_s)
+            if not plan:
+                raise ValueError("the model proposed no usable clips")
+            return plan
+        except (ValueError, KeyError, TypeError) as e:
+            last_err = e
+            log.warning("Unusable clip proposal, retrying: %s", e)
+    raise RuntimeError(f"Could not get usable clip proposals from the model: {last_err}")
+
+
+def shift_cues(cues: list[Cue], offset: float) -> list[Cue]:
+    return [
+        replace(c, t0=c.t0 - offset, t1=c.t1 - offset, wt=[w - offset for w in c.wt])
+        for c in cues
+    ]
+
+
+def clip_video_filter(layout: str, x_offset_pct: float) -> str:
+    """Filter chain that turns any frame into 1080x1920 (before the captions are added)."""
+    if layout.startswith("Center"):
+        x = max(0.0, min(1.0, x_offset_pct / 100.0))
+        return (
+            "crop=w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':x='(iw-out_w)*%.3f':y='(ih-out_h)/2',"
+            "scale=%d:%d:flags=lanczos,setsar=1" % (x, CLIP_W, CLIP_H)
+        )
+    return (
+        "split=2[a][b];"
+        "[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=8:2,"
+        "scale=%d:%d[bg];"
+        "[b]scale=w=%d:h=%d:force_original_aspect_ratio=decrease:force_divisible_by=2[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1" % (CLIP_W, CLIP_H, CLIP_W, CLIP_H)
+    )
+
+
+def run_ffmpeg_progress(
+    cmd: list[str], cwd: Path, duration: float, on_progress: Callable[[float], None], log_path: Path
+) -> None:
+    with open(log_path, "w", encoding="utf-8") as logf:
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=logf,
+                text=True, encoding="utf-8", errors="replace",
+            )
+        except FileNotFoundError as e:
+            raise RuntimeError("ffmpeg executable not found.") from e
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if line.startswith("out_time_ms=") and duration > 0:
+                try:
+                    seconds = int(line.split("=", 1)[1]) / 1_000_000
+                    on_progress(max(0.0, min(seconds / duration, 1.0)))
+                except ValueError:
+                    pass
+        proc.wait()
+    if proc.returncode != 0:
+        tail = "\n".join(log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-10:])
+        raise RuntimeError(f"FFmpeg failed while rendering a clip.\n{tail}")
+
+
+def render_clip(
+    video: Path,
+    cues: list[Cue],
+    start_id: int,
+    end_id: int,
+    workdir: Path,
+    style: TikTokStyle,
+    layout: str,
+    x_offset_pct: float,
+    out_path: Path,
+    video_duration: float,
+    on_progress: Callable[[float], None],
+) -> str:
+    """Render one vertical 1080x1920 clip with captions. Returns a note (may be empty)."""
+    start_id, end_id = expand_to_semantic_boundaries(
+        cues, start_id, end_id, MAX_CLIP_SECONDS
+    )
+    sel = cues[start_id - 1:end_id]
+    if not sel:
+        raise ValueError("The selected cue range is empty.")
+    clip_start = max(0.0, sel[0].t0 - PRE_ROLL)
+    clip_end = sel[-1].t1 + POST_ROLL
+    if video_duration > 0:
+        clip_end = min(clip_end, video_duration)
+    duration = clip_end - clip_start
+    if duration < 1.0:
+        raise ValueError("The selected clip is shorter than one second.")
+    if duration > MAX_CLIP_SECONDS:
+        raise ValueError(f"A clip may not be longer than {MAX_CLIP_SECONDS} seconds.")
+
+    note = ""
+    font_file = prepare_font(workdir, style.font)
+    if font_file is None:
+        note = f"The font file for '{style.font}' was not found, so a fallback font was used."
+    bottom_frac = 0.25 if layout.startswith("Blurred") else 0.30
+    ass_text = build_ass(shift_cues(sel, clip_start), CLIP_W, CLIP_H, style, font_file, bottom_frac)
+    if "Dialogue:" not in ass_text:
+        raise ValueError("The selected cues contain no text to show.")
+    (workdir / "clip_captions.ass").write_text(ass_text, encoding="utf-8")
+
+    vf = clip_video_filter(layout, x_offset_pct) + ",ass=clip_captions.ass:fontsdir=."
+    cmd = [
+        "ffmpeg", "-y", "-ss", f"{clip_start:.3f}", "-i", str(video), "-t", f"{duration:.3f}",
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
+        "-progress", "pipe:1", "-nostats", str(out_path),
+    ]
+    run_ffmpeg_progress(cmd, workdir, duration, on_progress, workdir / "ffmpeg_clip.log")
+    if not out_path.exists():
+        raise RuntimeError("FFmpeg finished but the clip file was not created.")
+    return note
+
+
+# --------------------------------------------------------------------------- #
+# Local transcription (faster-whisper)
+# --------------------------------------------------------------------------- #
+@st.cache_resource(show_spinner=False)
+def load_whisper(size: str):
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError as e:
+        raise RuntimeError(
+            "faster-whisper is not installed. Run: .\\.venv\\Scripts\\python.exe -m pip install -r requirements.txt"
+        ) from e
+    return WhisperModel(size, device="cpu", compute_type="int8")
+
+
+def segment_to_cues(seg) -> list[tuple[float, float, str, list[float]]]:
+    """Split one Whisper segment into subtitle-sized pieces using word timestamps."""
+    words = getattr(seg, "words", None) or []
+    if not words:
+        text = seg.text.strip()
+        return [(seg.start, seg.end, text, [seg.start])] if text else []
+    out: list[tuple[float, float, str, list[float]]] = []
+    cur: list = []
+
+    def flush() -> None:
+        if cur:
+            text = "".join(w.word for w in cur).strip()
+            if text:
+                out.append((cur[0].start, cur[-1].end, text, [w.start for w in cur]))
+            cur.clear()
+
+    for w in words:
+        cur.append(w)
+        text = "".join(x.word for x in cur).strip()
+        dur = cur[-1].end - cur[0].start
+        if (
+            len(text) >= MAX_CUE_CHARS
+            or dur >= MAX_CUE_SECONDS
+            or (len(text) >= 35 and text.endswith((".", "?", "!")))
+        ):
+            flush()
+    flush()
+    return out
+
+
+def transcribe_local(audio: Path, size: str, on_progress: Callable[[float], None]) -> list[Cue]:
+    model = load_whisper(size)
+    samples = load_audio_array(audio)
+    segments, info = model.transcribe(
+        samples, language="en", beam_size=5, vad_filter=True, word_timestamps=True
+    )
+    total = float(getattr(info, "duration", 0.0) or 0.0)
+    raw: list[tuple[float, float, str, list[float]]] = []
+    for seg in segments:
+        raw.extend(segment_to_cues(seg))
+        if total > 0:
+            on_progress(max(0.0, min(seg.end / total, 1.0)))
+    if not raw:
+        raise ValueError("No speech was detected in the audio (silent or unsupported audio?).")
+    cues: list[Cue] = []
+    for i, (s, e, t, wts) in enumerate(raw, start=1):
+        if e <= s:
+            e = s + 0.5
+        cues.append(Cue(i, format_ts(s), format_ts(e), t, "", t0=s, t1=e, wt=list(wts)))
+    return cues
+
+
+# --------------------------------------------------------------------------- #
+# Gemini (translation and clip selection)
+# --------------------------------------------------------------------------- #
+def _generate_json(client: genai.Client, model: str, system_prompt: str, contents: str) -> str:
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            resp = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                ),
+            )
+            return resp.text or ""
+        except genai_errors.APIError as e:
+            if e.code in RETRY_CODES and attempt < len(RETRY_DELAYS):
+                log.warning("Gemini error %s, retrying in %ss", e.code, RETRY_DELAYS[attempt])
+                time.sleep(RETRY_DELAYS[attempt])
+                continue
+            raise
+    return ""
+
+
+def _call_gemini(client: genai.Client, model: str, payload: list[dict]) -> str:
+    return _generate_json(
+        client, model, TRANSLATION_SYSTEM_PROMPT,
+        json.dumps({"entries": payload}, ensure_ascii=False),
+    )
+
+
+def _parse_json(text: str):
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    return json.loads(cleaned)
+
+
+def _translate_batch(client: genai.Client, batch: list[Cue], model: str) -> dict[int, str]:
+    payload = [{"id": c.index, "text": " ".join(c.en.split())} for c in batch]
+    last_err: Exception | None = None
+    for _ in range(3):
+        raw = _call_gemini(client, model, payload)
+        try:
+            data = _parse_json(raw)
+            items = data["translations"] if isinstance(data, dict) else data
+            mapping = {int(e["id"]): str(e["text"]).strip() for e in items}
+            missing = [c.index for c in batch if c.index not in mapping]
+            if missing:
+                raise ValueError(f"missing ids {missing[:5]}")
+            return {c.index: mapping[c.index] for c in batch}
+        except (ValueError, KeyError, TypeError) as e:  # JSONDecodeError is a ValueError
+            last_err = e
+            log.warning("Malformed translation batch, retrying: %s", e)
+    raise RuntimeError(f"The translation model returned malformed output 3 times: {last_err}")
+
+
+def translate_cues(
+    client: genai.Client, cues: list[Cue], model: str, on_progress: Callable[[float], None]
+) -> dict[int, str]:
+    result: dict[int, str] = {}
+    total = len(cues)
+    for start in range(0, total, TRANSLATION_BATCH_SIZE):
+        batch = cues[start:start + TRANSLATION_BATCH_SIZE]
+        result.update(_translate_batch(client, batch, model))
+        on_progress(min(start + TRANSLATION_BATCH_SIZE, total) / total)
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline
+# --------------------------------------------------------------------------- #
+def source_key(uploaded, url: str, whisper_size: str) -> str:
+    if uploaded is not None:
+        return f"file:{uploaded.name}:{uploaded.size}:{whisper_size}"
+    return f"url:{url}:{whisper_size}"
+
+
+def run_pipeline(client: genai.Client, uploaded, url: str, whisper_size: str, gemini_model: str) -> None:
+    key = source_key(uploaded, url, whisper_size)
+    cache = st.session_state.get("transcript_cache")
+    st.session_state.update(
+        video_path=None, cues=[], export_path=None, preview_path=None,
+        clip_plan=[], clip_outputs=[],
+    )
+
+    if cache and cache["key"] == key and Path(cache["video_path"]).exists():
+        video = Path(cache["video_path"])
+        cues = [replace(c, text="") for c in cache["cues"]]
+        st.info(T("Reusing the saved transcription of this video (skipping download and transcription)."))
+    else:
+        st.session_state.transcript_cache = None
+        workdir = new_workdir()
+
+        if uploaded is not None:
+            suffix = Path(uploaded.name).suffix.lower()
+            if suffix not in (".mp4", ".mov"):
+                raise ValueError("Only MP4 and MOV uploads are supported.")
+            video = workdir / f"source{suffix}"
+            video.write_bytes(uploaded.getbuffer())
+        else:
+            with st.spinner(T("Downloading video with yt-dlp...")):
+                video = download_video(url, workdir)
+
+        with st.spinner(T("Extracting audio...")):
+            audio = extract_audio(video, workdir)
+
+        with st.spinner((f"Loading Whisper model '{whisper_size}' (the first run downloads it)..." if st.session_state.get("ui_language") == "en" else f"Po ngarkohet modeli Whisper '{whisper_size}' (në ekzekutimin e parë shkarkohet)...")):
+            load_whisper(whisper_size)
+
+        bar_t = st.progress(0.0, text=T("Transcribing English speech locally..."))
+        cues = transcribe_local(
+            audio, whisper_size,
+            lambda p: bar_t.progress(p, text=T(f"Transcribing English speech locally... {p:.0%}")),
+        )
+        bar_t.empty()
+        st.session_state.transcript_cache = {
+            "key": key,
+            "video_path": str(video),
+            "cues": [replace(c, text="") for c in cues],
+        }
+
+    bar = st.progress(0.0, text=T("Translating to Albanian with Gemini..."))
+    translated = translate_cues(
+        client, cues, gemini_model,
+        lambda p: bar.progress(p, text=T(f"Translating to Albanian with Gemini... {p:.0%}")),
+    )
+    bar.empty()
+    for c in cues:
+        c.text = translated[c.index]
+
+    st.session_state.video_path = str(video)
+    st.session_state.cues = cues
+    st.session_state.job_id += 1
+
+
+# --------------------------------------------------------------------------- #
+# UI
+# --------------------------------------------------------------------------- #
+def init_state() -> None:
+    for key, default in {
+        "workdir": None, "video_path": None, "cues": [], "job_id": 0,
+        "export_path": None, "preview_path": None, "transcript_cache": None,
+        "clip_plan": [], "clip_plan_id": 0, "clip_outputs": [], "ui_language": "sq", "summary_outputs": {},
+    }.items():
+        st.session_state.setdefault(key, default)
+
+
+def get_api_key(widget_key: str = "gemini_api_key") -> str:
+    env_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+
+    if not env_key:
+        try:
+            env_key = str(st.secrets.get("GEMINI_API_KEY", "") or "").strip()
+        except Exception:
+            env_key = ""
+
+    if env_key:
+        st.sidebar.success(
+            "Gemini API key loaded securely."
+            if st.session_state.get("ui_language", "sq") == "en"
+            else "Çelësi Gemini API u lexua në mënyrë të sigurt."
+        )
+        return env_key
+
+    return st.sidebar.text_input(
+        T("Gemini API key"),
+        type="password",
+        key=widget_key,
+        help="From Google AI Studio."
+        if st.session_state.get("ui_language", "sq") == "en"
+        else "Nga Google AI Studio."
+    ).strip()
+
+def render_editor(cues: list[Cue], job_id: int) -> None:
+    with st.form("subtitle_editor"):
+        with st.container(height=650):
+            for i, c in enumerate(cues):
+                st.caption((f"#{c.index}  {c.start[:-4]} -> {c.end[:-4]}   |   EN: {c.en}" if st.session_state.get("ui_language") == "en" else f"#{c.index}  {c.start[:-4]} -> {c.end[:-4]}   |   Anglisht: {c.en}"))
+                st.text_area(
+                    (f"Cue {c.index}" if st.session_state.get("ui_language") == "en" else f"Titër {c.index}"), value=c.text, key=f"cue_{job_id}_{i}",
+                    height=70, label_visibility="collapsed",
+                )
+        saved = st.form_submit_button(T("Save changes"), type="primary")
+    if saved:
+        for i, c in enumerate(cues):
+            c.text = st.session_state[f"cue_{job_id}_{i}"].strip()
+        st.session_state.export_path = None   # previous renders are stale
+        st.session_state.preview_path = None
+        st.success(T("Changes saved."))
+
+
+def run_render(
+    video_path: Path, cues: list[Cue], style: TikTokStyle | None, classic_size: int, preview: bool
+) -> None:
+    label = "preview" if preview else "video"
+    bar = st.progress(0.0, text=T(f"Rendering {label} with FFmpeg..."))
+    try:
+        out, note = burn_subtitles(
+            video_path, cues, Path(st.session_state.workdir), style, classic_size,
+            lambda p: bar.progress(p, text=T(f"Rendering {label}... {p:.0%}")),
+            preview=preview,
+        )
+        bar.progress(1.0, text=T("Render complete."))
+        if preview:
+            st.session_state.preview_path = str(out)
+        else:
+            st.session_state.export_path = str(out)
+        if note:
+            st.warning(note)
+    except (ValueError, RuntimeError) as e:
+        bar.empty()
+        st.error(str(e))
+
+
+def render_player_and_export(cues: list[Cue], style: TikTokStyle | None, classic_size: int) -> None:
+    video_path = Path(st.session_state.video_path)
+    size_mb = video_path.stat().st_size / 1_048_576
+    if size_mb > PLAYER_MAX_MB:
+        st.warning(T(f"The source video is {size_mb:.0f} MB, so the in-page player is turned off to save memory."))
+    else:
+        preview_srt = build_srt(cues, wrap=False).encode("utf-8")
+        try:
+            st.video(str(video_path), subtitles={"Shqip": preview_srt})
+        except Exception:  # older Streamlit without subtitle support, or unplayable codec
+            st.video(str(video_path))
+        st.caption(T("Enable captions with the CC button in the player. MOV files may not preview in every browser; export still works."))
+    if style is not None:
+        st.caption(T("The player shows plain captions. The TikTok/Reels style only appears after rendering."))
+
+    st.info(T("Click **Save changes** in the editor before previewing or exporting."))
+
+    if style is not None:
+        if st.button((f"Preview style (first {PREVIEW_SECONDS} s)" if st.session_state.get("ui_language") == "en" else f"Parapamje e stilit ( {PREVIEW_SECONDS} sekondat e para)")):
+            run_render(video_path, cues, style, classic_size, preview=True)
+        preview_path = st.session_state.preview_path
+        if preview_path and Path(preview_path).exists():
+            st.video(preview_path)
+
+    if st.button(T("Export full video with burned-in captions"), type="primary"):
+        run_render(video_path, cues, style, classic_size, preview=False)
+
+    export_path = st.session_state.export_path
+    if export_path and Path(export_path).exists():
+        export_mb = Path(export_path).stat().st_size / 1_048_576
+        if export_mb > DOWNLOAD_MAX_MB:
+            st.info(T(f"The exported file is {export_mb:.0f} MB; too large for a browser download. It is here: {export_path}"))
+        else:
+            with open(export_path, "rb") as f:
+                st.download_button(
+                    T("Download MP4 with Albanian captions"), data=f,
+                    file_name="captioned_sq.mp4", mime="video/mp4",
+                )
+
+
+def retry_hint() -> str:
+    if st.session_state.get("transcript_cache"):
+        return "\n\n" + T("The transcription is saved: click Generate again with the same video to retry only the translation.")
+    return ""
+
+
+def explain_gemini_error(e: genai_errors.APIError) -> str:
+    msg = getattr(e, "message", None) or str(e)
+    if e.code == 429:
+        base = "Gemini quota or rate limit exceeded (free-tier limits). Wait a few minutes and retry."
+    elif e.code in (400, 401, 403):
+        base = "Gemini rejected the request. Check the API key, and whether the free tier is available in your region."
+    elif e.code == 404:
+        base = "Gemini model not found. Change the model name in the sidebar."
+    elif e.code in (500, 503, 504):
+        base = f"Gemini is overloaded or timed out (error {e.code}). Try again later or choose another model."
+    else:
+        base = f"Gemini API error {e.code}"
+    return T(base) + "\n" + msg
+
+
+def run_clip_render(
+    video_path: Path,
+    cues: list[Cue],
+    picks: list[tuple[str, int, int]],
+    clip_style: TikTokStyle,
+    layout: str,
+    x_off: float,
+) -> None:
+    out_dir = OUTPUT_ROOT / time.strftime("%Y%m%d_%H%M%S")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    workdir = Path(st.session_state.workdir)
+    video_duration = probe_duration(video_path)
+    overall = st.progress(0.0, text=T("Rendering clips..."))
+    results: list[dict] = []
+    notes: set[str] = set()
+    try:
+        for k, (title, s_id, e_id) in enumerate(picks, start=1):
+            def on_p(p: float, k: int = k) -> None:
+                overall.progress(
+                    min(1.0, ((k - 1) + p) / len(picks)),
+                    text=f"Rendering clip {k} of {len(picks)}... {p:.0%}",
+                )
+
+            out_path = out_dir / f"{k:02d}_{slugify(title)}.mp4"
+            note = render_clip(
+                video_path, cues, s_id, e_id, workdir, clip_style, layout, x_off,
+                out_path, video_duration, on_p,
+            )
+            if note:
+                notes.add(note)
+            results.append({"title": title, "path": str(out_path)})
+        overall.progress(1.0, text="All clips rendered.")
+    except (ValueError, RuntimeError) as e:
+        overall.empty()
+        st.error(str(e))
+    st.session_state.clip_outputs = results
+    for n in notes:
+        st.warning(n)
+
+
+def render_clips_section(
+    cues: list[Cue], style: TikTokStyle | None, api_key: str, gemini_model: str
+) -> None:
+    st.divider()
+    st.subheader(T("Vertical clips (9:16)"))
+    st.caption(T("1) Find key moments, 2) adjust the proposals, 3) render. Clips use the Albanian text above (click Save changes first if you edited it) and are saved to a folder on this PC."))
+    if style is None:
+        st.info("Clips always use the TikTok/Reels caption style (default settings, because 'Classic subtitles' is selected)." if st.session_state.get("ui_language") == "en" else "Klipet përdorin gjithmonë stilin TikTok/Reels (cilësimet standarde, sepse janë zgjedhur titrat klasikë).")
+    clip_style = style or TikTokStyle("Impact", 9.0, True, "Yellow", "Lower-middle")
+
+    c1, c2, c3 = st.columns(3)
+    n_clips = c1.slider(T("Number of clips"), 1, 10, 4)
+    min_s = c2.number_input(T("Min length (seconds)"), min_value=10, max_value=120, value=25, step=5)
+    max_s = c3.number_input(T("Max length (seconds)"), min_value=20, max_value=MAX_CLIP_SECONDS, value=60, step=5)
+    layout = st.radio(T("Layout"), LAYOUTS, horizontal=True, format_func=T)
+    x_off = 50
+    if layout.startswith("Center"):
+        x_off = st.slider(T("Crop position (0 = left edge, 100 = right edge)"), 0, 100, 50)
+
+    if st.button(T("Find key moments")):
+        if max_s <= min_s:
+            st.error(T("The maximum length must be larger than the minimum length."))
+        elif not api_key:
+            st.error(T("Missing Gemini API key."))
+        else:
+            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=180_000))
+            try:
+                with st.spinner(T("Asking Gemini to pick the best moments...")):
+                    plan = select_clips(client, gemini_model, cues, n_clips, float(min_s), float(max_s))
+                st.session_state.clip_plan = plan
+                st.session_state.clip_plan_id += 1
+                st.session_state.clip_outputs = []
+            except genai_errors.APIError as e:
+                st.error(explain_gemini_error(e))
+            except (ValueError, RuntimeError) as e:
+                st.error(str(e))
+            except Exception as e:  # last resort so the UI never shows a raw traceback
+                log.exception("Unexpected failure while selecting clips")
+                st.error(T(f"Unexpected error: {e}"))
+
+    plan = st.session_state.clip_plan
+    if not plan:
+        return
+
+    st.markdown("**Proposed clips** (edit the title or the start/end cue numbers, untick to skip)" if st.session_state.get("ui_language") == "en" else "**Klipet e propozuara** (redakto titullin ose numrat e titrave fillestarë/përfundimtarë; hiq shenjën për ta anashkaluar)")
+    total = len(cues)
+    picks: list[tuple[str, int, int]] = []
+    for i, d in enumerate(plan):
+        key = f"{st.session_state.clip_plan_id}_{i}"
+        with st.container(border=True):
+            col_a, col_b, col_c, col_d = st.columns([1, 4, 2, 2])
+            use = col_a.checkbox(T("Use"), value=True, key=f"clip_use_{key}")
+            title = col_b.text_input(T("Title"), value=d["title"], key=f"clip_title_{key}")
+            s_id = int(col_c.number_input(
+                T("Start cue"), min_value=1, max_value=total, value=int(d["start_id"]), key=f"clip_s_{key}"))
+            e_id = int(col_d.number_input(
+                T("End cue"), min_value=1, max_value=total, value=int(d["end_id"]), key=f"clip_e_{key}"))
+            valid = e_id >= s_id
+            if not valid:
+                st.warning(T("The end cue is before the start cue."))
+            else:
+                dur = cues[e_id - 1].t1 - cues[s_id - 1].t0
+                st.caption(
+                    f"{format_ts(cues[s_id - 1].t0)[:-4]} -> {format_ts(cues[e_id - 1].t1)[:-4]}"
+                    f"  |  {dur:.0f} s  |  {d['reason']}"
+                )
+                st.caption(T("Opens with: ") + (cues[s_id - 1].text or cues[s_id - 1].en))
+                if dur > MAX_CLIP_SECONDS:
+                    st.warning(f"This clip is longer than {MAX_CLIP_SECONDS} seconds.")
+                    valid = False
+            if use and valid and title.strip():
+                picks.append((title.strip(), s_id, e_id))
+
+    st.info(T("Rendering is CPU-heavy: expect each clip to take about as long as it plays, or longer."))
+    if st.button((f"Render {len(picks)} clip(s)" if st.session_state.get("ui_language") == "en" else f"Gjenero {len(picks)} klip(e)"), type="primary", disabled=not picks):
+        run_clip_render(Path(st.session_state.video_path), cues, picks, clip_style, layout, float(x_off))
+
+    outputs = st.session_state.clip_outputs
+    if outputs:
+        folder = Path(outputs[0]["path"]).parent
+        st.success((f"Saved {len(outputs)} clip(s) in: {folder}" if st.session_state.get("ui_language") == "en" else f"U ruajtën {len(outputs)} klip(e) në: {folder}"))
+        if hasattr(os, "startfile") and st.button(T("Open clips folder")):
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+        labels = {f"{k:02d}  {o['title']}": o["path"] for k, o in enumerate(outputs, start=1)}
+        choice = st.selectbox(T("Preview a clip"), list(labels), index=None, placeholder=T("Choose a clip to preview"))
+        if choice and Path(labels[choice]).exists():
+            st.video(labels[choice])
+
+
+def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> None:
+    st.title(T("Albanian AI Captioner"))
+    st.caption(T("English video -> local Whisper transcript -> Gemini Albanian translation -> edit -> burn-in export"))
+
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        st.error(T("FFmpeg/ffprobe not found on PATH. Install FFmpeg and restart the terminal."))
+        st.stop()
+
+    # Gemini API key, model and Whisper size are shared from main().
+    st.sidebar.divider()
+    mode = st.sidebar.radio(T("Caption style"), ["TikTok / Reels (word highlight)", "Classic subtitles"], format_func=T)
+    style: TikTokStyle | None
+    classic_size = 18
+    if mode.startswith("TikTok"):
+        font = st.sidebar.selectbox(T("Font"), list(FONT_CHOICES), index=0)
+        size_pct = st.sidebar.slider(T("Text size (% of the shorter video side)"), 5, 14, 9)
+        uppercase = st.sidebar.checkbox(T("UPPERCASE text"), value=True)
+        color = st.sidebar.selectbox(T("Highlight colour"), list(HIGHLIGHT_COLORS), index=0, format_func=T)
+        position = st.sidebar.selectbox(T("Position"), POSITIONS, index=0, format_func=T)
+        style = TikTokStyle(font, float(size_pct), uppercase, color, position)
+    else:
+        style = None
+        classic_size = st.sidebar.slider(T("Burned-in font size"), 12, 40, 18)
+    st.sidebar.caption(T("Free-tier Gemini data may be used by Google to improve its products. Avoid private videos."))
+
+    col_a, col_b = st.columns(2)
+    uploaded = col_a.file_uploader(T("Upload a video (MP4/MOV)"), type=["mp4", "mov"], key="caption_upload")
+    url = col_b.text_input(T("...or paste a video URL (YouTube, TikTok, etc.)"), key="caption_url").strip()
+
+    if st.button(T("Generate Albanian subtitles"), type="primary"):
+        if uploaded is not None and url:
+            st.error(T("Provide either an upload or a URL, not both."))
+        elif uploaded is None and not url:
+            st.error(T("Upload a video or enter a URL first."))
+        elif not api_key:
+            st.error(T("Missing Gemini API key. Set GEMINI_API_KEY or enter it in the sidebar."))
+        elif not gemini_model:
+            st.error(T("Enter a Gemini model name in the sidebar."))
+        else:
+            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
+            try:
+                run_pipeline(client, uploaded, url, whisper_size, gemini_model)
+            except genai_errors.APIError as e:
+                st.error(explain_gemini_error(e) + retry_hint())
+            except (ValueError, RuntimeError) as e:
+                st.error(str(e) + retry_hint())
+            except Exception as e:
+                log.exception("Unexpected failure")
+                st.error(f"Unexpected error: {e}" + retry_hint())
+
+    cues: list[Cue] = st.session_state.cues
+    if cues and st.session_state.video_path:
+        st.divider()
+        left, right = st.columns([1, 1])
+        with right:
+            st.subheader(T("Subtitle editor"))
+            render_editor(cues, st.session_state.job_id)
+        with left:
+            st.subheader(T("Preview & export"))
+            render_player_and_export(cues, style, classic_size)
+        render_clips_section(cues, style, api_key, gemini_model)
+
+
+# --------------------------------------------------------------------------- #
+# AI Video Summary: persistent, isolated working directory and dual narration
+# --------------------------------------------------------------------------- #
+def summary_source_id(video: Path) -> str:
+    """Content-addressed cache key; hashes incrementally to keep RAM usage low."""
+    h = hashlib.sha256()
+    with video.open("rb") as f:
+        while True:
+            chunk = f.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:20]
+
+
+def valid_video_file(path: Path) -> bool:
+    """Return True only when a non-trivial video file can be probed successfully."""
+    try:
+        return path.exists() and path.stat().st_size > 100_000 and probe_duration(path) > 0.5
+    except Exception:
+        return False
+
+
+def summary_dir(source_id: str) -> Path:
+    root = Path(__file__).resolve().parent / "summaries" / source_id
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def save_cues_json(path: Path, cues: list[Cue]) -> None:
+    data = [dict(index=c.index, start=c.start, end=c.end, en=c.en, text=c.text,
+                 t0=c.t0, t1=c.t1, wt=c.wt) for c in cues]
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_cues_json(path: Path) -> list[Cue]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return [Cue(**x) for x in data]
+
+
+def get_summary_transcript(video: Path, work: Path, whisper_size: str) -> list[Cue]:
+    cache_file = work / "transcript.json"
+    if cache_file.exists():
+        try:
+            return load_cues_json(cache_file)
+        except Exception:
+            log.warning("Summary transcript cache was invalid; rebuilding it.")
+    # Reuse the current Captioner transcript when it is the same source file.
+    current = st.session_state.get("video_path")
+    if current and Path(current).exists():
+        try:
+            same_source = Path(current).resolve() == video.resolve()
+            if not same_source:
+                try:
+                    same_source = summary_source_id(Path(current)) == work.name
+                except OSError:
+                    same_source = False
+            if same_source and st.session_state.get("cues"):
+                cues = [replace(c) for c in st.session_state.cues]
+                save_cues_json(cache_file, cues)
+                return cues
+        except OSError:
+            pass
+    audio = work / "summary_audio.wav"
+    if not audio.exists():
+        extract_audio(video, work)
+        made = work / "audio.wav"
+        if made.exists() and made != audio:
+            shutil.copy2(made, audio)
+    bar = st.progress(0.0, text=T("Transcribing source video locally with Whisper..."))
+    cues = transcribe_local(audio, whisper_size,
+        lambda v: bar.progress(v, text=T(f"Transcribing source video... {v:.0%}")))
+    bar.empty()
+    save_cues_json(cache_file, cues)
+    return cues
+
+
+
+def create_summary_plan(client: genai.Client, model: str, cues: list[Cue]) -> dict:
+    """Create one English narration script and select relevant source footage."""
+
+    if not cues:
+        raise ValueError("The source transcript is empty.")
+
+    lines = [
+        f"[{c.t0:.2f}-{c.t1:.2f}] {c.en}"
+        for c in cues if c.en.strip()
+    ]
+
+    transcript = "\n".join(lines)
+
+    if not transcript.strip():
+        raise ValueError("The source transcript contains no usable text.")
+
+    # Preserve the entire transcript by summarizing large sections separately.
+    if len(transcript) > 85000:
+        chunks = []
+        current = []
+        current_length = 0
+
+        for line in lines:
+            if current and current_length + len(line) > 60000:
+                chunks.append("\n".join(current))
+
+                overlap = current[-8:]
+                current = overlap
+                current_length = sum(len(x) for x in current)
+
+            current.append(line)
+            current_length += len(line)
+
+        if current:
+            chunks.append("\n".join(current))
+
+        notes = []
+
+        for index, chunk in enumerate(chunks, 1):
+            prompt = (
+                f"Analyze section {index} of {len(chunks)} of a video transcript.\n"
+                "Extract the important facts, explanations, examples, causes, "
+                "consequences and conclusions.\n"
+                "Preserve relevant timestamps in your notes.\n"
+                "Do not invent information or omit important details.\n"
+                "Return JSON with one key: notes.\n\n"
+                "TRANSCRIPT SECTION:\n" + chunk
+            )
+
+            raw = _generate_json(
+                client,
+                model,
+                "You are an expert documentary researcher. Return valid JSON only.",
+                prompt
+            )
+
+            data = _parse_json(raw)
+            section_notes = str(data.get("notes", "")).strip()
+
+            if not section_notes:
+                raise RuntimeError(
+                    f"Gemini returned empty research notes for section {index}."
+                )
+
+            notes.append(section_notes)
+
+        transcript = "\n\n".join(notes)
+
+    system_prompt = (
+        "You are an expert documentary editor and English scriptwriter. "
+        "Create accurate, engaging and natural spoken English narration. "
+        "Preserve factual accuracy. Never invent information."
+    )
+
+    base_prompt = (
+        "Create a high-quality original video summary from the source transcript.\n\n"
+        "NARRATION REQUIREMENTS:\n"
+        "- Write the narration ONLY in natural English.\n"
+        "- Do not generate an Albanian narration script.\n"
+        "- Determine the appropriate narration length from the source content.\n"
+        "- There is no predetermined duration or fixed word-count target.\n"
+        "- Do not make the summary artificially short.\n"
+        "- Do not add filler to make it longer.\n"
+        "- Explain important facts, context, causes, implications, examples "
+        "and conclusions.\n"
+        "- Preserve the original meaning and factual accuracy.\n"
+        "- Avoid unnecessary repetition.\n"
+        "- Write naturally for spoken narration.\n\n"
+        "FOOTAGE SELECTION:\n"
+        "- Select 8-30 relevant source-video intervals.\n"
+        "- Use timestamps from the transcript.\n"
+        "- Keep intervals in chronological order and non-overlapping.\n"
+        "- Each interval must have start, end and reason.\n\n"
+        "Return ONLY valid JSON in this format:\n"
+        "{\n"
+        '  "script_en": "Complete English narration",\n'
+        '  "segments": [\n'
+        '    {"start": 0.0, "end": 10.0, "reason": "Explanation"}\n'
+        "  ]\n"
+        "}\n\n"
+        "SOURCE TRANSCRIPT:\n" + transcript
+    )
+
+    last_issue = ""
+
+    for attempt in range(3):
+        prompt = base_prompt
+
+        if attempt:
+            prompt += (
+                "\n\nYour previous response failed validation. "
+                f"Problem: {last_issue}. "
+                "Generate the complete English narration and valid segments again. "
+                "Return valid JSON only."
+            )
+
+        raw = _generate_json(
+            client,
+            model,
+            system_prompt,
+            prompt
+        )
+
+        try:
+            candidate = _parse_json(raw)
+        except Exception as exc:
+            last_issue = f"Invalid JSON: {exc}"
+            continue
+
+        if not isinstance(candidate, dict):
+            last_issue = "Response is not a JSON object."
+            continue
+
+        script = str(candidate.get("script_en", "")).strip()
+        raw_segments = candidate.get("segments")
+
+        if not script:
+            last_issue = "English narration is empty."
+            continue
+
+        if not isinstance(raw_segments, list):
+            last_issue = "Segments must be a list."
+            continue
+
+        duration = max((c.t1 for c in cues), default=0.0)
+        valid = []
+
+        for seg in raw_segments:
+            try:
+                start = float(seg["start"])
+                end = float(seg["end"])
+
+                if 0 <= start < end <= duration and end - start >= 2:
+                    valid.append({
+                        "start": start,
+                        "end": end,
+                        "reason": str(seg.get("reason", ""))
+                    })
+
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        valid.sort(key=lambda x: x["start"])
+
+        cleaned = []
+        previous_end = 0.0
+
+        for seg in valid:
+            if seg["start"] < previous_end:
+                continue
+
+            cleaned.append(seg)
+            previous_end = seg["end"]
+
+        if not cleaned:
+            last_issue = "No usable video segments were selected."
+            continue
+
+        return {
+            "script_en": script,
+            "segments": cleaned
+        }
+
+    raise ValueError(
+        "Gemini could not generate a valid English summary after 3 attempts. "
+        f"Last issue: {last_issue}"
+    )
+
+def build_summary_montage(video: Path, segments: list[dict], out: Path, aspect: str) -> None:
+    """Render selected source moments to a normalized silent montage on disk."""
+    work = out.parent / "segments"
+    work.mkdir(parents=True, exist_ok=True)
+    files = []
+    for i, seg in enumerate(segments):
+        a, b = float(seg["start"]), float(seg["end"])
+        piece = work / f"part_{i:02d}.mp4"
+        if aspect == "9:16":
+            vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+        else:
+            vf = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
+        run_checked(["ffmpeg", "-y", "-ss", f"{a:.3f}", "-i", str(video), "-t", f"{b-a:.3f}",
+                     "-an", "-vf", vf, "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
+                     "-crf", "23", "-pix_fmt", "yuv420p", str(piece)], "Rendering summary footage")
+        files.append(piece)
+    concat = work / "concat.txt"
+    concat.write_text("\n".join("file '" + x.resolve().as_posix().replace("'", "'\\''") + "'" for x in files), encoding="utf-8")
+    run_checked(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat), "-an",
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", str(out)],
+                "Joining summary footage")
+
+
+def make_tts(
+    script: str,
+    voice: str,
+    audio_path: Path,
+    subtitle_path: Path,
+    whisper_size: str,
+) -> None:
+    """Generate English narration and synchronized English subtitle timings."""
+
+    try:
+        import edge_tts
+    except ImportError as e:
+        raise RuntimeError(
+            "edge-tts is missing. Install it with: python -m pip install edge-tts"
+        ) from e
+
+    boundaries = []
+
+    async def _run():
+        comm = edge_tts.Communicate(script, voice, boundary="WordBoundary")
+
+        with audio_path.open("wb") as audio_file:
+            async for chunk in comm.stream():
+                if chunk["type"] == "audio":
+                    audio_file.write(chunk["data"])
+
+                elif chunk["type"] == "WordBoundary":
+                    text = str(chunk.get("text", "")).strip()
+
+                    if text:
+                        start = int(chunk["offset"] / 10_000)
+                        end = int(
+                            (chunk["offset"] + chunk["duration"]) / 10_000
+                        )
+
+                        boundaries.append({
+                            "start": start,
+                            "end": max(end, start + 100),
+                            "text": text,
+                        })
+
+    asyncio.run(_run())
+
+    if not audio_path.exists() or audio_path.stat().st_size < 1024:
+        raise RuntimeError("Text-to-speech did not create a valid audio file.")
+
+    # Fallback: transcribe the actual generated English audio.
+    # Decode through FFmpeg to avoid the PyAV metadata_errors issue.
+    if not boundaries:
+        log.warning(
+            "Edge TTS returned no word timings. Falling back to Faster-Whisper."
+        )
+
+        wav_path = audio_path.with_name(
+            audio_path.stem + "_whisper_fallback.wav"
+        )
+
+        try:
+            run_checked(
+                [
+                    "ffmpeg", "-y",
+                    "-i", str(audio_path),
+                    "-vn",
+                    "-ac", "1",
+                    "-ar", "16000",
+                    "-sample_fmt", "s16",
+                    str(wav_path)
+                ],
+                "Preparing English narration for subtitle synchronization"
+            )
+
+            whisper = load_whisper(whisper_size)
+            samples = load_audio_array(wav_path)
+
+            segments, info = whisper.transcribe(
+                samples,
+                language="en",
+                beam_size=5,
+                vad_filter=True,
+                word_timestamps=True,
+            )
+
+            for segment in segments:
+                words = getattr(segment, "words", None) or []
+
+                if words:
+                    for word in words:
+                        word_text = str(word.word or "").strip()
+
+                        if not word_text:
+                            continue
+
+                        start = int(float(word.start) * 1000)
+                        end = int(float(word.end) * 1000)
+
+                        boundaries.append({
+                            "start": start,
+                            "end": max(end, start + 100),
+                            "text": word_text,
+                        })
+
+                else:
+                    parts = str(segment.text or "").split()
+
+                    if not parts:
+                        continue
+
+                    seg_start = float(segment.start)
+                    seg_end = max(float(segment.end), seg_start + 0.1)
+
+                    weights = [max(1, len(w)) for w in parts]
+                    total_weight = sum(weights)
+                    cursor = seg_start
+
+                    for part, weight in zip(parts, weights):
+                        duration = (
+                            (seg_end - seg_start) * weight / total_weight
+                        )
+
+                        start = int(cursor * 1000)
+                        cursor += duration
+                        end = int(cursor * 1000)
+
+                        boundaries.append({
+                            "start": start,
+                            "end": max(end, start + 100),
+                            "text": part,
+                        })
+
+        except Exception as e:
+            log.exception("Whisper subtitle fallback failed")
+
+            raise RuntimeError(
+                f"Could not synchronize English subtitles using Whisper: {e}"
+            ) from e
+
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+    if not boundaries:
+        raise RuntimeError(
+            "Neither Edge TTS nor Whisper returned usable subtitle timings."
+        )
+
+    def stamp(ms: int) -> str:
+        ms = max(0, ms)
+        h, rem = divmod(ms, 3_600_000)
+        m, rem = divmod(rem, 60_000)
+        sec, milli = divmod(rem, 1000)
+        return f"{h:02d}:{m:02d}:{sec:02d},{milli:03d}"
+
+    groups = []
+    group = []
+
+    for word in boundaries:
+        candidate = group + [word]
+        candidate_text = " ".join(x["text"] for x in candidate)
+
+        if group and (
+            len(group) >= 7 or len(candidate_text) > 46
+        ):
+            groups.append(group)
+            group = []
+
+        group.append(word)
+
+    if group:
+        groups.append(group)
+
+    lines = []
+
+    for idx, words in enumerate(groups, 1):
+        start = words[0]["start"]
+        end = max(words[-1]["end"], start + 250)
+        caption = " ".join(x["text"] for x in words)
+
+        lines.append(
+            f"{idx}\n{stamp(start)} --> {stamp(end)}\n{caption}\n"
+        )
+
+    subtitle_path.write_text(
+        "\n".join(lines),
+        encoding="utf-8-sig"
+    )
+
+    subtitle_path.with_suffix(".words.json").write_text(
+        json.dumps(boundaries, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+
+    log.info(
+        "English subtitle timings created: %s words, %s captions.",
+        len(boundaries),
+        len(groups)
+    )
+
+def translate_summary_cues_resilient(client, cues, model):
+    """Translate Summary captions with automatic batch splitting on malformed output."""
+    result = {}
+
+    def translate_batch(batch):
+        if not batch:
+            return
+
+        try:
+            translated_part = _translate_batch(client, batch, model)
+            missing = [
+                cue.index for cue in batch
+                if cue.index not in translated_part
+                or not str(translated_part[cue.index]).strip()
+            ]
+
+            if missing:
+                raise RuntimeError(
+                    f"Translation response missing or empty IDs: {missing}"
+                )
+
+            result.update(translated_part)
+
+        except Exception as exc:
+            if len(batch) == 1:
+                raise RuntimeError(
+                    f"Summary translation failed for caption ID {batch[0].index}: {exc}"
+                ) from exc
+
+            middle = len(batch) // 2
+            logging.warning(
+                "Summary translation batch failed (%s captions). Splitting into %s + %s.",
+                len(batch), middle, len(batch) - middle
+            )
+
+            translate_batch(batch[:middle])
+            translate_batch(batch[middle:])
+
+    batch_size = 8
+    for start in range(0, len(cues), batch_size):
+        translate_batch(cues[start:start + batch_size])
+
+    return result
+
+
+def translate_summary_srt(
+    client: genai.Client,
+    model: str,
+    english_srt: Path,
+    albanian_srt: Path
+) -> list[Cue]:
+    """Translate complete English caption groups and preserve word timings."""
+
+    content = english_srt.read_text(encoding="utf-8-sig")
+    pattern = re.compile(
+        r"(\d+)\s*\n"
+        r"(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*"
+        r"(\d{2}:\d{2}:\d{2},\d{3})\s*\n"
+        r"(.*?)(?=\n\s*\n|\Z)",
+        re.DOTALL
+    )
+    matches = list(pattern.finditer(content))
+
+    if not matches:
+        raise RuntimeError("Could not read the English subtitle file.")
+
+    def to_seconds(value: str) -> float:
+        h, m, rest = value.split(":")
+        s, ms = rest.split(",")
+        return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000
+
+    words_path = english_srt.with_suffix(".words.json")
+    if not words_path.exists():
+        raise RuntimeError("English word-timing cache is missing. Regenerate narration.")
+
+    boundaries = json.loads(words_path.read_text(encoding="utf-8"))
+    cues = []
+
+    for index, match in enumerate(matches, 1):
+        start = match.group(2)
+        end = match.group(3)
+        english = " ".join(match.group(4).split())
+
+        if not english:
+            continue
+
+        t0 = to_seconds(start)
+        t1 = to_seconds(end)
+
+        word_times = [
+            float(item["start"]) / 1000
+            for item in boundaries
+            if t0 - 0.08 <= float(item["start"]) / 1000 < t1 + 0.08
+        ]
+
+        if not word_times:
+            word_times = [t0]
+
+        cues.append(
+            Cue(
+                index, start, end, english, "",
+                t0=t0, t1=t1, wt=word_times
+            )
+        )
+
+    if not cues:
+        raise RuntimeError("No usable English subtitle captions were found.")
+
+    translated = translate_summary_cues_resilient(
+        client, cues, model
+    )
+
+    output = []
+    cache = []
+
+    for cue in cues:
+        text = translated.get(cue.index, "").strip()
+        if not text:
+            raise RuntimeError(
+                f"Albanian translation missing for caption {cue.index}."
+            )
+
+        cue.text = text
+        output.append(
+            f"{cue.index}\n{cue.start} --> {cue.end}\n{text}\n"
+        )
+        cache.append({
+            "index": cue.index,
+            "start": cue.start,
+            "end": cue.end,
+            "en": cue.en,
+            "text": cue.text,
+            "t0": cue.t0,
+            "t1": cue.t1,
+            "wt": cue.wt
+        })
+
+    albanian_srt.write_text("\n".join(output), encoding="utf-8-sig")
+    albanian_srt.with_suffix(".cues.json").write_text(
+        json.dumps(cache, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+
+    log.info("Albanian subtitles created: %s captions.", len(output))
+    return cues
+
+
+def build_summary_ass(
+    cues: list[Cue],
+    width: int,
+    height: int,
+    style: TikTokStyle,
+    font_file: Path | None = None,
+    bottom_margin_frac: float = 0.30,
+) -> str:
+    """
+    Summary captions:
+    Maximum 2 rows, maximum 3 words per row.
+    Longer cues are displayed in sequential groups of up to 6 words.
+    """
+    fontname, _, bold = FONT_CHOICES[style.font]
+    size = max(12, round(min(width, height) * style.size_pct / 100))
+    outline = max(2, round(size * 0.09))
+    margin_lr = round(width * 0.07)
+    max_text_width = (width - 2 * margin_lr) * 0.92 - 2 * outline
+
+    if style.position == "Center":
+        align, margin_v = 5, 0
+        pos_tag = "{\\an5\\pos(%d,%d)}" % (width // 2, height // 2)
+    else:
+        align, margin_v = 2, round(height * bottom_margin_frac)
+        pos_tag = "{\\an2\\pos(%d,%d)}" % (
+            width // 2, height - margin_v
+        )
+
+    highlight = HIGHLIGHT_COLORS[style.color]
+
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {width}",
+        f"PlayResY: {height}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Tik,{fontname},{size},&H00{highlight},&H00FFFFFF,"
+        f"&H00000000,&H80000000,{bold},0,0,0,100,100,0,0,1,"
+        f"{outline},0,{align},{margin_lr},{margin_lr},{margin_v},1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
+        "MarginV, Effect, Text",
+    ]
+
+    for cue in cues:
+        words = [
+            clean_ass_word(word, style.uppercase)
+            for word in cue.text.split()
+        ]
+        words = [word for word in words if word]
+
+        if not words:
+            continue
+
+        cue_start = max(0.0, float(cue.t0))
+        cue_end = max(float(cue.t1), cue_start + 0.12)
+        total_cs = max(1, int(round((cue_end - cue_start) * 100)))
+
+        starts = albanian_word_times(cue, len(words))
+        starts = [
+            min(cue_end, max(cue_start, float(value)))
+            for value in starts
+        ]
+
+        raw_durations = []
+        for i in range(len(words)):
+            next_time = (
+                starts[i + 1]
+                if i + 1 < len(words)
+                else cue_end
+            )
+            raw_durations.append(max(0.01, next_time - starts[i]))
+
+        min_cs = min(10, max(1, total_cs // len(words)))
+        weight_sum = sum(raw_durations)
+
+        durations = [
+            max(
+                min_cs,
+                int(round(total_cs * duration / weight_sum))
+            )
+            for duration in raw_durations
+        ]
+
+        difference = total_cs - sum(durations)
+
+        if difference > 0:
+            durations[-1] += difference
+        elif difference < 0:
+            remaining = -difference
+            for i in sorted(
+                range(len(durations)),
+                key=lambda j: durations[j],
+                reverse=True
+            ):
+                available = max(0, durations[i] - min_cs)
+                reduction = min(available, remaining)
+                durations[i] -= reduction
+                remaining -= reduction
+                if remaining == 0:
+                    break
+
+        # Display no more than 6 words at once.
+        # Each event has at most 2 rows and 3 words per row.
+        cue_start_cs = max(0, int(round(cue_start * 100)))
+        word_offset = 0
+
+        while word_offset < len(words):
+            chunk_end = min(word_offset + 6, len(words))
+            chunk_indices = list(range(word_offset, chunk_end))
+            chunk_count = len(chunk_indices)
+
+            # Balance the two rows when there are 4 or 5 words.
+            if chunk_count <= 3:
+                first_row_count = chunk_count
+            elif chunk_count == 4:
+                first_row_count = 2
+            else:
+                first_row_count = 3
+
+            first_row = chunk_indices[:first_row_count]
+            second_row = chunk_indices[first_row_count:]
+
+            rendered_rows = []
+
+            for row in (first_row, second_row):
+                if not row:
+                    continue
+
+                rendered_words = []
+                for word_index in row:
+                    duration_cs = max(1, durations[word_index])
+                    rendered_words.append(
+                        "{\\k" + str(duration_cs) + "}" +
+                        words[word_index]
+                    )
+
+                rendered_rows.append(" ".join(rendered_words))
+
+            caption_text = pos_tag + r"\N".join(rendered_rows)
+
+            elapsed_before = sum(durations[:word_offset])
+            chunk_duration = sum(durations[word_offset:chunk_end])
+
+            event_start_cs = cue_start_cs + elapsed_before
+            event_end_cs = event_start_cs + max(1, chunk_duration)
+
+            lines.append(
+                "Dialogue: 0,%s,%s,Tik,,0,0,0,,%s"
+                % (
+                    format_ass_time(event_start_cs),
+                    format_ass_time(event_end_cs),
+                    caption_text
+                )
+            )
+
+            word_offset = chunk_end
+
+    return "\n".join(lines) + "\n"
+
+def render_summary_video(
+    montage: Path,
+    audio: Path,
+    subtitles: Path,
+    output: Path,
+    aspect: str,
+    cues: list[Cue],
+    style: TikTokStyle | None,
+    classic_font_size: int
+) -> None:
+    """Render English narration with Albanian captions using Captioner styles."""
+
+    workdir = output.parent
+    scale = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+    if style is None:
+        srt_path = workdir / "summary_subtitles.srt"
+        srt_path.write_text(build_srt(cues, wrap=True), encoding="utf-8")
+
+        classic_style = (
+            f"FontName=Arial,FontSize={classic_font_size},"
+            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+            "BorderStyle=1,Outline=2,Shadow=0,MarginV=30"
+        )
+        vf = (
+            f"{scale},subtitles=summary_subtitles.srt:"
+            f"charenc=UTF-8:force_style='{classic_style}'"
+        )
+    else:
+        width, height = probe_display_size(montage)
+        font_file = prepare_font(workdir, style.font)
+        ass_text = build_readable_ass(cues, width, height, style, font_file)
+        ass_path = workdir / "summary_captions.ass"
+        ass_path.write_text(ass_text, encoding="utf-8")
+        vf = f"{scale},ass=summary_captions.ass:fontsdir=."
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-stream_loop", "-1", "-i", str(montage.resolve()),
+        "-i", str(audio.resolve()),
+        "-vf", vf,
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-shortest",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "22",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(output.resolve())
+    ]
+
+    result = subprocess.run(
+        cmd,
+        cwd=str(workdir),
+        capture_output=True,
+        text=True
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "FFmpeg summary rendering failed:\n"
+            + (result.stderr[-5000:] if result.stderr else "Unknown FFmpeg error")
+        )
+
+
+
+def run_summary(
+    video: Path,
+    client: genai.Client,
+    model: str,
+    whisper_size: str,
+    aspect: str,
+    voices: dict[str, str],
+    style: TikTokStyle | None,
+    classic_font_size: int
+) -> dict[str, Path]:
+
+    sid = summary_source_id(video)
+    work = summary_dir(sid)
+
+    plan_path = work / f"plan_english_sq_subtitles_v3_{slugify(model)}.json"
+
+    if plan_path.exists():
+        try:
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            if not plan.get("script_en") or not plan.get("segments"):
+                plan = None
+        except Exception:
+            plan = None
+    else:
+        plan = None
+
+    if plan is None:
+        cues = get_summary_transcript(video, work, whisper_size)
+        with st.spinner(
+            T("Gemini is preparing the English narration and selecting footage...")
+        ):
+            plan = create_summary_plan(client, model, cues)
+
+        plan_path.write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2),
+            encoding="utf-8"
+        )
+
+    voice = voices["en"]
+    voice_sig = hashlib.sha256(voice.encode()).hexdigest()[:8]
+
+    render_dir = work / (
+        f"english_audio_sq_subtitles_"
+        f"{aspect.replace(':', 'x')}_{voice_sig}"
+    )
+    render_dir.mkdir(parents=True, exist_ok=True)
+
+    montage = render_dir / "montage.mp4"
+    if not valid_video_file(montage):
+        montage.unlink(missing_ok=True)
+        build_summary_montage(video, plan["segments"], montage, aspect)
+
+    audio = render_dir / "narration_en.mp3"
+    english_srt = render_dir / "captions_en.srt"
+    albanian_srt = render_dir / "captions_sq.srt"
+    word_cache = english_srt.with_suffix(".words.json")
+    cue_cache = albanian_srt.with_suffix(".cues.json")
+    boundary_marker = render_dir / ".edge_wordboundary_v2"
+
+    if style is None:
+        style_data = {
+            "mode": "classic",
+            "font_size": int(classic_font_size)
+        }
+    else:
+        style_data = {
+            "mode": "tiktok",
+            "font": style.font,
+            "size_pct": style.size_pct,
+            "uppercase": style.uppercase,
+            "color": style.color,
+            "position": style.position
+        }
+
+    style_data["summary_caption_engine"] = "readable_static_v8"
+
+    style_sig = hashlib.sha256(
+        json.dumps(style_data, sort_keys=True).encode()
+    ).hexdigest()[:10]
+
+    output = render_dir / f"summary_en_audio_sq_subtitles_{style_sig}.mp4"
+
+    if not valid_video_file(output):
+        output.unlink(missing_ok=True)
+
+        if (
+            not audio.exists()
+            or audio.stat().st_size < 1024
+            or not english_srt.exists()
+            or english_srt.stat().st_size < 20
+            or not word_cache.exists()
+            or not boundary_marker.exists()
+        ):
+            make_tts(
+                plan["script_en"],
+                voice,
+                audio,
+                english_srt,
+                whisper_size
+            )
+            boundary_marker.write_text(
+                "Explicit Edge TTS WordBoundary enabled", encoding="utf-8"
+            )
+
+        if (
+            not albanian_srt.exists()
+            or albanian_srt.stat().st_size < 20
+            or not cue_cache.exists()
+        ):
+            translate_summary_srt(
+                client, model, english_srt, albanian_srt
+            )
+
+        if not cue_cache.exists():
+            raise RuntimeError("Translated subtitle timing cache was not created.")
+
+        saved_cues = json.loads(cue_cache.read_text(encoding="utf-8"))
+        cues = [
+            Cue(
+                int(item["index"]),
+                item["start"],
+                item["end"],
+                item["en"],
+                item["text"],
+                t0=float(item["t0"]),
+                t1=float(item["t1"]),
+                wt=[float(x) for x in item.get("wt", [])]
+            )
+            for item in saved_cues
+        ]
+
+        render_summary_video(
+            montage,
+            audio,
+            albanian_srt,
+            output,
+            aspect,
+            cues,
+            style,
+            classic_font_size
+        )
+
+        if not valid_video_file(output):
+            raise RuntimeError(
+                "The English narration with Albanian subtitles "
+                "did not produce a valid video."
+            )
+
+    return {"en_sq": output}
+
+def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
+
+    st.title(T("AI Video Summary"))
+
+    st.caption(
+        T(
+            "Create an English narrated video summary with synchronized "
+            "Albanian subtitles. AI determines the appropriate summary length."
+        )
+    )
+
+    st.warning(
+        T(
+            "Use only videos you own or are authorized to process. "
+            "Video downloads may be restricted by platform terms or copyright."
+        )
+    )
+
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        st.error(
+            T("FFmpeg/ffprobe not found on PATH. Install FFmpeg and restart the terminal.")
+        )
+        return
+
+    c1, c2 = st.columns(2)
+
+    uploaded = c1.file_uploader(
+        T("Upload source video (MP4/MOV)"),
+        type=["mp4", "mov"],
+        key="summary_upload"
+    )
+
+    url = c2.text_input(
+        T("Or video URL"),
+        key="summary_url"
+    ).strip()
+
+    aspect = st.selectbox(
+        T("Output aspect ratio"),
+        ["16:9", "9:16"],
+        format_func=lambda x: (
+            T("Landscape 16:9")
+            if x == "16:9"
+            else T("Portrait 9:16")
+        )
+    )
+
+    voice = st.selectbox(
+        T("English narrator voice"),
+        [
+            "en-US-GuyNeural",
+            "en-US-JennyNeural",
+            "en-GB-RyanNeural"
+        ],
+        index=0
+    )
+
+    st.subheader(T("Subtitle appearance"))
+
+    summary_mode = st.radio(
+        T("Caption style"),
+        ["TikTok / Reels (word highlight)", "Classic subtitles"],
+        key="summary_caption_mode"
+    )
+
+    summary_style: TikTokStyle | None = None
+    summary_classic_size = 18
+
+    if summary_mode.startswith("TikTok"):
+        summary_font = st.selectbox(
+            T("Font"),
+            list(FONT_CHOICES),
+            index=0,
+            key="summary_caption_font"
+        )
+        summary_size = st.slider(
+            T("Text size (% of the shorter video side)"),
+            5, 14, 9,
+            key="summary_caption_size"
+        )
+        summary_uppercase = st.checkbox(
+            T("UPPERCASE text"),
+            value=True,
+            key="summary_caption_uppercase"
+        )
+        summary_color = st.selectbox(
+            T("Highlight colour"),
+            list(HIGHLIGHT_COLORS),
+            index=0,
+            format_func=T,
+            key="summary_caption_color"
+        )
+        summary_position = st.selectbox(
+            T("Position"),
+            POSITIONS,
+            index=0,
+            format_func=T,
+            key="summary_caption_position"
+        )
+        summary_style = TikTokStyle(
+            summary_font,
+            float(summary_size),
+            summary_uppercase,
+            summary_color,
+            summary_position
+        )
+    else:
+        summary_classic_size = st.slider(
+            T("Burned-in font size"),
+            12, 40, 18,
+            key="summary_classic_size"
+        )
+
+    if st.button(
+        T("Generate English summary with Albanian subtitles"),
+        type="primary"
+    ):
+
+        st.session_state.summary_outputs = {}
+
+        if bool(uploaded) == bool(url):
+            st.error(
+                T("Choose exactly one source: upload a video OR enter a URL.")
+            )
+
+        elif not api_key or not model:
+            st.error(
+                T("Missing Gemini API key. Set GEMINI_API_KEY or enter it in the sidebar.")
+            )
+
+        else:
+            temp = (
+                Path(__file__).resolve().parent
+                / "summaries"
+                / "_incoming"
+            )
+
+            temp.mkdir(parents=True, exist_ok=True)
+
+            try:
+                if uploaded is not None:
+                    suffix = Path(uploaded.name).suffix.lower()
+
+                    if suffix not in (".mp4", ".mov"):
+                        raise ValueError(
+                            "Only MP4 and MOV files are supported."
+                        )
+
+                    raw = uploaded.getbuffer()
+                    digest = hashlib.sha256(raw).hexdigest()[:20]
+
+                    video = temp / f"upload_{digest}{suffix}"
+
+                    if not video.exists():
+                        video.write_bytes(raw)
+
+                else:
+                    url_id = hashlib.sha256(
+                        url.encode()
+                    ).hexdigest()[:20]
+
+                    video = temp / f"url_{url_id}.mp4"
+
+                    if not valid_video_file(video):
+                        video.unlink(missing_ok=True)
+
+                        dl = temp / f"download_{url_id}"
+                        dl.mkdir(parents=True, exist_ok=True)
+
+                        got = download_video(url, dl)
+                        shutil.copy2(got, video)
+
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=240_000)
+                )
+
+                outputs = run_summary(
+                    video,
+                    client,
+                    model,
+                    whisper_size,
+                    aspect,
+                    {"en": voice},
+                    summary_style,
+                    summary_classic_size
+                )
+
+                st.session_state.summary_outputs = {
+                    key: str(value)
+                    for key, value in outputs.items()
+                }
+
+                st.success(
+                    T(
+                        "Your English narrated summary with Albanian subtitles "
+                        "was generated successfully."
+                    )
+                )
+
+            except genai_errors.APIError as e:
+                st.error(explain_gemini_error(e))
+
+            except Exception as e:
+                log.exception("AI Video Summary failed")
+                st.error(str(e))
+
+    outputs = st.session_state.get("summary_outputs", {})
+
+    if outputs and outputs.get("en_sq"):
+        st.divider()
+        st.subheader(T("Summary output"))
+
+        path = Path(outputs["en_sq"])
+
+        if path.is_file():
+            st.video(str(path))
+
+            if path.stat().st_size <= DOWNLOAD_MAX_MB * 1024 * 1024:
+                with path.open("rb") as f:
+                    st.download_button(
+                        (
+                            "Download English video with Albanian subtitles"
+                            if st.session_state.get("ui_language") == "en"
+                            else "Shkarko videon me narrator anglisht dhe titra shqip"
+                        ),
+                        f,
+                        file_name="summary_english_audio_albanian_subtitles.mp4",
+                        mime="video/mp4",
+                        key="download_summary_en_sq"
+                    )
+
+            else:
+                st.info(
+                    (
+                        f"File saved locally: {path}"
+                        if st.session_state.get("ui_language") == "en"
+                        else f"Videoja u ruajt lokalisht: {path}"
+                    )
+                )
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Albanian AI Studio",
+        page_icon="✨",
+        layout="wide",
+        initial_sidebar_state="expanded"
+    )
+
+    apply_professional_theme()
+
+    # Butoni Light/Dark
+    btn_label = "☀️ Light" if st.session_state.get("theme_mode", "dark") == "dark" else "🌙 Dark"
+    if st.sidebar.button(btn_label, key="theme_toggle", use_container_width=True):
+        st.session_state.theme_mode = "light" if st.session_state.get("theme_mode", "dark") == "dark" else "dark"
+        st.rerun()
+    init_state()
+    top_left, top_right = st.columns([4, 1])
+    with top_right:
+        lang_choice = st.selectbox(T("Language / Gjuha"), ["Shqip", "English"],
+                                   index=0 if st.session_state.ui_language == "sq" else 1,
+                                   key="ui_language_selector")
+        st.session_state.ui_language = "sq" if lang_choice == "Shqip" else "en"
+    # One shared Gemini/Whisper configuration for both application modules.
+    st.sidebar.divider()
+    api_key = get_api_key("shared_gemini_api_key")
+    gemini_model = st.sidebar.text_input(
+        T("Gemini model"), value=DEFAULT_GEMINI_MODEL, key="shared_gemini_model"
+    ).strip()
+    whisper_size = st.sidebar.selectbox(
+        T("Whisper model size"), WHISPER_SIZES, index=0, key="shared_whisper_size"
+    )
+
+    tabs = st.tabs([T("AI Captioner"), T("AI Video Summary")])
+    with tabs[0]:
+        render_captioner_ui(api_key, gemini_model, whisper_size)
+    with tabs[1]:
+        render_summary_ui(api_key, gemini_model, whisper_size)
+
+
+if __name__ == "__main__":
+    main()

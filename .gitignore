@@ -1,0 +1,30 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+# API keys and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local media and generated files
+clips/
+summaries/
+tts_test/
+
+# Local tunnel executable
+cloudflared.exe
+
+# Backup files
+app_backup*.py
+app_before*.py
+app.py.backup*
+requirements.txt.backup*
+*.bak
+
+# Local development and test scripts
+start.ps1
+test_gemini.py
+test_page.py
+tts_test.py
