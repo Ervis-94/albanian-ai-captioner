@@ -28,3 +28,8 @@ start.ps1
 test_gemini.py
 test_page.py
 tts_test.py
+.streamlit/*.backup*
+
+.gitignore.backup*
+
+README.md.backup*

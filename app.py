@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import atexit
 import asyncio
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import logging
@@ -98,7 +100,7 @@ MAX_CUE_SECONDS = 6.0
 RETRY_DELAYS = [15, 30, 60]
 RETRY_CODES = (429, 500, 503, 504)
 PLAYER_MAX_MB = 150
-DOWNLOAD_MAX_MB = 400
+DOWNLOAD_MAX_MB = 500
 MAX_GROUP_WORDS = 3
 PREVIEW_SECONDS = 10
 FONT_CHOICES = {
@@ -1210,24 +1212,57 @@ def expand_to_semantic_boundaries(
 def normalize_clips(
     items: list, cues: list[Cue], n_clips: int, min_s: float, max_s: float
 ) -> list[dict]:
-    """Validate proposals and expand their boundaries to complete spoken thoughts."""
+    """Validate clip proposals, preserve valid clips and log rejection reasons."""
     pos = {c.index: p for p, c in enumerate(cues)}
     plan: list[dict] = []
+    rejected: dict[str, int] = {}
+
+    def reject(reason: str) -> None:
+        rejected[reason] = rejected.get(reason, 0) + 1
+
+    if not isinstance(items, list):
+        raise ValueError("Gemini returned an invalid clips structure.")
+
     for it in items:
-        try:
-            raw_start, raw_end = int(it["start_id"]), int(it["end_id"])
-            if raw_start not in pos or raw_end not in pos:
-                continue
-            if pos[raw_end] < pos[raw_start]:
-                raw_start, raw_end = raw_end, raw_start
-            start_id, end_id = expand_to_semantic_boundaries(cues, raw_start, raw_end, max_s)
-            s, e = pos[start_id], pos[end_id]
-        except (KeyError, ValueError, TypeError):
+        if not isinstance(it, dict):
+            reject("invalid_structure")
             continue
 
-        duration = cues[e].t1 - cues[s].t0
-        if duration < min_s * 0.75 or duration > max_s:
+        try:
+            raw_start = int(it["start_id"])
+            raw_end = int(it["end_id"])
+        except (KeyError, ValueError, TypeError, OverflowError):
+            reject("invalid_ids")
             continue
+
+        if raw_start not in pos or raw_end not in pos:
+            reject("unknown_cue_ids")
+            continue
+
+        if pos[raw_end] < pos[raw_start]:
+            raw_start, raw_end = raw_end, raw_start
+
+        try:
+            start_id, end_id = expand_to_semantic_boundaries(
+                cues, raw_start, raw_end, max_s
+            )
+        except ValueError as e:
+            if "exceeding" in str(e).lower():
+                reject("semantic_expansion_exceeds_max")
+            else:
+                reject("invalid_boundaries")
+            continue
+
+        s, e = pos[start_id], pos[end_id]
+        duration = cues[e].t1 - cues[s].t0
+
+        if duration < min_s * 0.75:
+            reject("too_short")
+            continue
+        if duration > max_s:
+            reject("too_long")
+            continue
+
         plan.append({
             "title": str(it.get("title") or "Clip").strip()[:80],
             "reason": str(it.get("reason") or "").strip(),
@@ -1235,21 +1270,61 @@ def normalize_clips(
             "end_id": end_id,
         })
 
-    # Sort chronologically and remove overlaps after semantic expansion.
-    plan.sort(key=lambda d: d["start_id"])
+    plan.sort(key=lambda d: pos[d["start_id"]])
+
     out: list[dict] = []
-    last_end = 0
-    for d in plan:
-        if d["start_id"] <= last_end:
+    last_end_pos = -1
+
+    for item in plan:
+        start_pos = pos[item["start_id"]]
+        end_pos = pos[item["end_id"]]
+
+        if start_pos <= last_end_pos:
+            reject("overlapping_clips")
             continue
-        out.append(d)
-        last_end = d["end_id"]
-    return out[:n_clips]
+
+        out.append(item)
+        last_end_pos = end_pos
+
+        if len(out) >= n_clips:
+            break
+
+    if rejected:
+        log.warning(
+            "Clip validation: accepted=%d rejected=%s",
+            len(out), rejected
+        )
+
+    return out
 
 
 def select_clips(
-    client: genai.Client, model: str, cues: list[Cue], n_clips: int, min_s: float, max_s: float
+    client: genai.Client, model: str, cues: list[Cue],
+    n_clips: int, min_s: float, max_s: float
 ) -> list[dict]:
+    """Select clips and make one supplemental request if valid clips are missing."""
+    if not cues:
+        raise ValueError("No transcript captions are available for clip selection.")
+
+    usable_cues = [
+        c for c in cues
+        if (c.en or "").strip() or (c.text or "").strip()
+    ]
+    if not usable_cues:
+        raise ValueError(
+            "The transcript contains no usable text. Generate the subtitles again."
+        )
+
+    transcript_start = min(c.t0 for c in usable_cues)
+    transcript_end = max(c.t1 for c in usable_cues)
+    transcript_duration = transcript_end - transcript_start
+
+    if transcript_duration < min_s * 0.75:
+        raise ValueError(
+            f"The transcript is only {transcript_duration:.1f} seconds long. "
+            f"At least {min_s * 0.75:.1f} seconds are needed for the selected minimum clip length."
+        )
+
     payload = {
         "target_clips": n_clips,
         "min_seconds": min_s,
@@ -1262,25 +1337,140 @@ def select_clips(
                 "en": " ".join(c.en.split()),
                 "sq": " ".join(c.text.split()),
             }
-            for c in cues
+            for c in usable_cues
         ],
     }
-    contents = json.dumps(payload, ensure_ascii=False)
-    last_err: Exception | None = None
-    for _ in range(3):
-        raw = _generate_json(client, model, CLIP_SYSTEM_PROMPT, contents)
-        try:
-            data = _parse_json(raw)
-            items = data["clips"] if isinstance(data, dict) else data
-            plan = normalize_clips(items, cues, n_clips, min_s, max_s)
-            if not plan:
-                raise ValueError("the model proposed no usable clips")
-            return plan
-        except (ValueError, KeyError, TypeError) as e:
-            last_err = e
-            log.warning("Unusable clip proposal, retrying: %s", e)
-    raise RuntimeError(f"Could not get usable clip proposals from the model: {last_err}")
 
+    contents = json.dumps(payload, ensure_ascii=False)
+    raw = _generate_json(client, model, CLIP_SYSTEM_PROMPT, contents)
+
+    try:
+        data = _parse_json(raw)
+    except (ValueError, TypeError) as e:
+        log.warning("Gemini returned invalid clip JSON: %s", e)
+        raise RuntimeError(
+            "Gemini returned an unreadable clip proposal. Please try again."
+        ) from e
+
+    items = data.get("clips") if isinstance(data, dict) else data
+
+    if not isinstance(items, list):
+        raise RuntimeError(
+            "Gemini's response did not contain a valid list of clips."
+        )
+
+    plan = normalize_clips(items, usable_cues, n_clips, min_s, max_s)
+
+    # Map cue IDs to positions for ordering and overlap checks.
+    cue_pos = {c.index: i for i, c in enumerate(usable_cues)}
+
+    # If Gemini returned fewer valid clips, make one supplemental request.
+    missing = n_clips - len(plan)
+
+    if missing > 0:
+
+        excluded_clips = [
+            {
+                "start_id": clip["start_id"],
+                "end_id": clip["end_id"],
+                "start": round(usable_cues[cue_pos[clip["start_id"]]].t0, 1),
+                "end": round(usable_cues[cue_pos[clip["end_id"]]].t1, 1),
+            }
+            for clip in plan
+        ]
+
+        retry_payload = dict(payload)
+        retry_payload["target_clips"] = missing
+        retry_payload["excluded_clips"] = excluded_clips
+
+        supplemental_prompt = (
+            CLIP_SYSTEM_PROMPT
+            + " This is a supplemental request to fill missing clip slots. "
+            + "Return up to target_clips NEW clips only. "
+            + "Do not repeat or overlap any interval listed in excluded_clips. "
+            + "Every start_id and end_id must be an integer matching an exact cue ID "
+            + "in the supplied cues. Do not invent, modify or guess cue IDs. "
+            + "Return only the same JSON structure."
+        )
+
+        try:
+            log.info(
+                "Requesting %d supplemental clip(s); already accepted=%d.",
+                missing, len(plan)
+            )
+
+            supplemental_raw = _generate_json(
+                client,
+                model,
+                supplemental_prompt,
+                json.dumps(retry_payload, ensure_ascii=False),
+            )
+
+            supplemental_data = _parse_json(supplemental_raw)
+            supplemental_items = (
+                supplemental_data.get("clips")
+                if isinstance(supplemental_data, dict)
+                else supplemental_data
+            )
+
+            if not isinstance(supplemental_items, list):
+                raise ValueError("Supplemental response did not contain a clip list.")
+
+            candidates = normalize_clips(
+                supplemental_items,
+                usable_cues,
+                max(1, len(supplemental_items)),
+                min_s,
+                max_s,
+            )
+
+            used_ranges = [
+                (cue_pos[clip["start_id"]], cue_pos[clip["end_id"]])
+                for clip in plan
+            ]
+
+            for candidate in candidates:
+                candidate_start = cue_pos[candidate["start_id"]]
+                candidate_end = cue_pos[candidate["end_id"]]
+
+                overlaps = any(
+                    candidate_start <= used_end
+                    and candidate_end >= used_start
+                    for used_start, used_end in used_ranges
+                )
+
+                if overlaps:
+                    log.warning(
+                        "Supplemental clip rejected because it overlaps an existing clip."
+                    )
+                    continue
+
+                plan.append(candidate)
+                used_ranges.append((candidate_start, candidate_end))
+
+                if len(plan) >= n_clips:
+                    break
+
+        except Exception as e:
+            log.warning(
+                "Supplemental clip selection failed; keeping %d valid clip(s): %s",
+                len(plan), e
+            )
+
+    plan.sort(key=lambda clip: cue_pos[clip["start_id"]])
+
+    if not plan:
+        raise RuntimeError(
+            "Gemini did not find any usable clips. The proposed moments may "
+            "be too short, incomplete, overlapping, or outside the selected "
+            "duration limits. Try a longer video or adjust the clip lengths."
+        )
+
+    log.info(
+        "Clip selection completed: %d valid clip(s) out of %d requested.",
+        len(plan), n_clips
+    )
+    return plan
 
 def shift_cues(cues: list[Cue], offset: float) -> list[Cue]:
     return [
@@ -1522,78 +1712,145 @@ def translate_cues(
 # --------------------------------------------------------------------------- #
 # Pipeline
 # --------------------------------------------------------------------------- #
-def source_key(uploaded, url: str, whisper_size: str) -> str:
-    if uploaded is not None:
-        return f"file:{uploaded.name}:{uploaded.size}:{whisper_size}"
+@st.cache_resource
+def get_caption_executor() -> ThreadPoolExecutor:
+    return ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="caption-worker"
+    )
+
+
+def source_key(
+    upload_name: str | None,
+    upload_size: int | None,
+    upload_hash: str | None,
+    url: str,
+    whisper_size: str,
+) -> str:
+    if upload_name is not None:
+        return f"file:{upload_name}:{upload_size}:{upload_hash}:{whisper_size}"
     return f"url:{url}:{whisper_size}"
 
 
-def run_pipeline(client: genai.Client, uploaded, url: str, whisper_size: str, gemini_model: str) -> None:
-    key = source_key(uploaded, url, whisper_size)
-    cache = st.session_state.get("transcript_cache")
-    st.session_state.update(
-        video_path=None, cues=[], export_path=None, preview_path=None,
-        clip_plan=[], clip_outputs=[],
+def _set_caption_progress(
+    progress: dict,
+    lock,
+    stage: str,
+    value: float = 0.0,
+) -> None:
+    with lock:
+        progress["stage"] = stage
+        progress["value"] = max(0.0, min(float(value), 1.0))
+
+
+def run_pipeline_worker(
+    client: genai.Client,
+    upload_path: str | None,
+    upload_name: str | None,
+    upload_size: int | None,
+    upload_hash: str | None,
+    url: str,
+    whisper_size: str,
+    gemini_model: str,
+    cached_transcript: dict | None,
+    progress: dict,
+    progress_lock,
+) -> dict:
+    """Run caption generation without accessing Streamlit or session state."""
+
+    key = source_key(
+        upload_name, upload_size, upload_hash, url, whisper_size
     )
 
-    if cache and cache["key"] == key and Path(cache["video_path"]).exists():
+    cache = cached_transcript
+    if (
+        cache
+        and cache.get("key") == key
+        and Path(cache.get("video_path", "")).exists()
+    ):
         video = Path(cache["video_path"])
+        workdir = video.parent
         cues = [replace(c, text="") for c in cache["cues"]]
-        st.info(T("Reusing the saved transcription of this video (skipping download and transcription)."))
-    else:
-        st.session_state.transcript_cache = None
-        workdir = new_workdir()
 
-        if uploaded is not None:
-            suffix = Path(uploaded.name).suffix.lower()
+        with progress_lock:
+            progress["transcript_cache"] = cache
+
+    else:
+        if upload_path is not None:
+            workdir = Path(upload_path).parent
+            suffix = Path(upload_name or upload_path).suffix.lower()
+
             if suffix not in (".mp4", ".mov"):
                 raise ValueError("Only MP4 and MOV uploads are supported.")
-            video = workdir / f"source{suffix}"
-            video.write_bytes(uploaded.getbuffer())
+
+            video = Path(upload_path)
+            if not video.exists():
+                raise FileNotFoundError("The uploaded video file is missing.")
+
         else:
-            with st.spinner(T("Downloading video with yt-dlp...")):
-                video = download_video(url, workdir)
+            workdir = Path(tempfile.mkdtemp(prefix="sq_captioner_"))
+            atexit.register(shutil.rmtree, workdir, ignore_errors=True)
 
-        with st.spinner(T("Extracting audio...")):
-            audio = extract_audio(video, workdir)
+            _set_caption_progress(progress, progress_lock, "download")
+            video = download_video(url, workdir)
 
-        with st.spinner((f"Loading Whisper model '{whisper_size}' (the first run downloads it)..." if st.session_state.get("ui_language") == "en" else f"Po ngarkohet modeli Whisper '{whisper_size}' (në ekzekutimin e parë shkarkohet)...")):
-            load_whisper(whisper_size)
+        _set_caption_progress(progress, progress_lock, "extract")
+        audio = extract_audio(video, workdir)
 
-        bar_t = st.progress(0.0, text=T("Transcribing English speech locally..."))
+        _set_caption_progress(progress, progress_lock, "whisper_load")
+        load_whisper(whisper_size)
+
+        _set_caption_progress(progress, progress_lock, "transcribe")
+
         cues = transcribe_local(
-            audio, whisper_size,
-            lambda p: bar_t.progress(p, text=T(f"Transcribing English speech locally... {p:.0%}")),
+            audio,
+            whisper_size,
+            lambda p: _set_caption_progress(
+                progress, progress_lock, "transcribe", p
+            ),
         )
-        bar_t.empty()
-        st.session_state.transcript_cache = {
+
+        cache = {
             "key": key,
             "video_path": str(video),
             "cues": [replace(c, text="") for c in cues],
         }
 
-    bar = st.progress(0.0, text=T("Translating to Albanian with Gemini..."))
-    translated = translate_cues(
-        client, cues, gemini_model,
-        lambda p: bar.progress(p, text=T(f"Translating to Albanian with Gemini... {p:.0%}")),
-    )
-    bar.empty()
-    for c in cues:
-        c.text = translated[c.index]
+        with progress_lock:
+            progress["transcript_cache"] = cache
 
-    st.session_state.video_path = str(video)
-    st.session_state.cues = cues
-    st.session_state.job_id += 1
+    _set_caption_progress(progress, progress_lock, "translate")
+
+    translated = translate_cues(
+        client,
+        cues,
+        gemini_model,
+        lambda p: _set_caption_progress(
+            progress, progress_lock, "translate", p
+        ),
+    )
+
+    for cue in cues:
+        cue.text = translated[cue.index]
+
+    _set_caption_progress(progress, progress_lock, "done", 1.0)
+
+    return {
+        "video_path": str(video),
+        "workdir": str(workdir),
+        "cues": cues,
+        "transcript_cache": cache,
+    }
 
 
 # --------------------------------------------------------------------------- #
 # UI
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
 def init_state() -> None:
     for key, default in {
         "workdir": None, "video_path": None, "cues": [], "job_id": 0,
         "export_path": None, "preview_path": None, "transcript_cache": None,
-        "clip_plan": [], "clip_plan_id": 0, "clip_outputs": [], "ui_language": "sq", "summary_outputs": {},
+        "clip_plan": [], "clip_plan_id": 0, "clip_outputs": [], "ui_language": "sq", "summary_outputs": {}, "caption_job": None, "caption_error": None,
     }.items():
         st.session_state.setdefault(key, default)
 
@@ -1694,9 +1951,9 @@ def render_player_and_export(cues: list[Cue], style: TikTokStyle | None, classic
 
     export_path = st.session_state.export_path
     if export_path and Path(export_path).exists():
-        export_mb = Path(export_path).stat().st_size / 1_048_576
-        if export_mb > DOWNLOAD_MAX_MB:
-            st.info(T(f"The exported file is {export_mb:.0f} MB; too large for a browser download. It is here: {export_path}"))
+        export_size_mb = Path(export_path).stat().st_size / 1_048_576
+        if export_size_mb > DOWNLOAD_MAX_MB:
+            st.warning(T("This video exceeds the 500 MB download limit."))
         else:
             with open(export_path, "rb") as f:
                 st.download_button(
@@ -1776,8 +2033,40 @@ def render_clips_section(
         st.info("Clips always use the TikTok/Reels caption style (default settings, because 'Classic subtitles' is selected)." if st.session_state.get("ui_language") == "en" else "Klipet përdorin gjithmonë stilin TikTok/Reels (cilësimet standarde, sepse janë zgjedhur titrat klasikë).")
     clip_style = style or TikTokStyle("Impact", 9.0, True, "Yellow", "Lower-middle")
 
+    video_path = Path(st.session_state.video_path)
+    video_duration = None
+    max_allowed_clips = 0
+
+    try:
+        if not video_path.is_file():
+            raise RuntimeError("Video file not found. Please upload the video again.")
+
+        video_duration = probe_duration(video_path)
+
+        if video_duration >= 90:
+            max_allowed_clips = int(video_duration // 60) + 1
+
+    except (ValueError, RuntimeError) as e:
+        st.error(str(e))
+
     c1, c2, c3 = st.columns(3)
-    n_clips = c1.slider(T("Number of clips"), 1, 10, 4)
+    if max_allowed_clips > 1:
+        n_clips = c1.slider(
+            T("Number of clips"),
+            min_value=1,
+            max_value=max_allowed_clips,
+            value=min(4, max_allowed_clips),
+        )
+    elif max_allowed_clips == 1:
+        n_clips = 1
+        c1.caption(T("Number of clips") + ": 1")
+    else:
+        n_clips = 0
+        st.warning(
+            "Videoja duhet të jetë të paktën 1 minutë e 30 sekonda për të gjeneruar klipe."
+            if st.session_state.get("ui_language") != "en"
+            else "The video must be at least 1 minute and 30 seconds long to generate clips."
+        )
     min_s = c2.number_input(T("Min length (seconds)"), min_value=10, max_value=120, value=25, step=5)
     max_s = c3.number_input(T("Max length (seconds)"), min_value=20, max_value=MAX_CLIP_SECONDS, value=60, step=5)
     layout = st.radio(T("Layout"), LAYOUTS, horizontal=True, format_func=T)
@@ -1785,27 +2074,66 @@ def render_clips_section(
     if layout.startswith("Center"):
         x_off = st.slider(T("Crop position (0 = left edge, 100 = right edge)"), 0, 100, 50)
 
-    if st.button(T("Find key moments")):
+    if st.button(T("Find key moments"), disabled=(max_allowed_clips < 1)):
+        st.session_state.clip_plan = []
+        st.session_state.clip_outputs = []
+
         if max_s <= min_s:
             st.error(T("The maximum length must be larger than the minimum length."))
+        elif max_allowed_clips < 1:
+            st.warning(
+                "Videoja është shumë e shkurtër për të gjeneruar klipe."
+                if st.session_state.get("ui_language") != "en"
+                else "The video is too short to generate clips."
+            )
         elif not api_key:
             st.error(T("Missing Gemini API key."))
         else:
-            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=180_000))
             try:
-                with st.spinner(T("Asking Gemini to pick the best moments...")):
-                    plan = select_clips(client, gemini_model, cues, n_clips, float(min_s), float(max_s))
-                st.session_state.clip_plan = plan
-                st.session_state.clip_plan_id += 1
-                st.session_state.clip_outputs = []
+                current_duration = probe_duration(video_path)
+
+                if current_duration < 90:
+                    st.warning(
+                        "Videoja duhet të jetë të paktën 1 minutë e 30 sekonda."
+                        if st.session_state.get("ui_language") != "en"
+                        else "The video must be at least 1 minute and 30 seconds long."
+                    )
+                else:
+                    current_max_clips = int(current_duration // 60) + 1
+                    actual_n_clips = min(int(n_clips), current_max_clips)
+
+                    if actual_n_clips < n_clips:
+                        st.warning(
+                            f"Numri i klipeve u kufizua në {actual_n_clips}."
+                            if st.session_state.get("ui_language") != "en"
+                            else f"The number of clips was limited to {actual_n_clips}."
+                        )
+
+                    client = genai.Client(
+                        api_key=api_key,
+                        http_options=types.HttpOptions(timeout=180_000)
+                    )
+
+                    with st.spinner(T("Asking Gemini to pick the best moments...")):
+                        plan = select_clips(
+                            client,
+                            gemini_model,
+                            cues,
+                            actual_n_clips,
+                            float(min_s),
+                            float(max_s),
+                        )
+
+                    st.session_state.clip_plan = plan
+                    st.session_state.clip_plan_id += 1
+
             except genai_errors.APIError as e:
                 st.error(explain_gemini_error(e))
             except (ValueError, RuntimeError) as e:
                 st.error(str(e))
-            except Exception as e:  # last resort so the UI never shows a raw traceback
+            except Exception as e:
                 log.exception("Unexpected failure while selecting clips")
                 st.error(T(f"Unexpected error: {e}"))
-
     plan = st.session_state.clip_plan
     if not plan:
         return
@@ -1849,11 +2177,103 @@ def render_clips_section(
         st.success((f"Saved {len(outputs)} clip(s) in: {folder}" if st.session_state.get("ui_language") == "en" else f"U ruajtën {len(outputs)} klip(e) në: {folder}"))
         if hasattr(os, "startfile") and st.button(T("Open clips folder")):
             os.startfile(str(folder))  # type: ignore[attr-defined]
+        for k, o in enumerate(outputs, start=1):
+            clip_path = Path(o["path"])
+            if clip_path.is_file():
+                clip_size_mb = clip_path.stat().st_size / 1_048_576
+                if clip_size_mb > DOWNLOAD_MAX_MB:
+                    st.warning(
+                        T(f"Clip {k} exceeds the 500 MB download limit.")
+                    )
+                else:
+                    with clip_path.open("rb") as clip_file:
+                        st.download_button(
+                            (
+                                f"Download clip {k}: {o['title']}"
+                                if st.session_state.get("ui_language") == "en"
+                                else f"Shkarko klipin {k}: {o['title']}"
+                            ),
+                            data=clip_file,
+                            file_name=clip_path.name,
+                            mime="video/mp4",
+                            key=f"download_clip_{k}",
+                        )
+
         labels = {f"{k:02d}  {o['title']}": o["path"] for k, o in enumerate(outputs, start=1)}
         choice = st.selectbox(T("Preview a clip"), list(labels), index=None, placeholder=T("Choose a clip to preview"))
         if choice and Path(labels[choice]).exists():
             st.video(labels[choice])
 
+
+@st.fragment(run_every="1s")
+def render_caption_job_status() -> None:
+    job = st.session_state.get("caption_job")
+
+    if job is None:
+        error = st.session_state.get("caption_error")
+        if error:
+            st.error(error)
+        return
+
+    future = job["future"]
+    progress = job["progress"]
+    lock = job["lock"]
+
+    with lock:
+        stage = progress.get("stage", "starting")
+        value = float(progress.get("value", 0.0))
+        cached = progress.get("transcript_cache")
+
+    if cached:
+        st.session_state.transcript_cache = cached
+
+    stage_labels = {
+        "starting": "Preparing the transcription...",
+        "download": "Downloading video with yt-dlp...",
+        "extract": "Extracting audio...",
+        "whisper_load": "Loading the Whisper model...",
+        "transcribe": "Transcribing English speech locally...",
+        "translate": "Translating to Albanian with Gemini...",
+        "done": "Finishing subtitle generation...",
+    }
+
+    label = T(stage_labels.get(stage, "Processing video..."))
+
+    if stage in ("transcribe", "translate"):
+        label += f" {value:.0%}"
+
+    st.info(label)
+    st.progress(value, text=label)
+
+    if future.done():
+        try:
+            result = future.result()
+
+            st.session_state.video_path = result["video_path"]
+            st.session_state.workdir = result["workdir"]
+            st.session_state.cues = result["cues"]
+            st.session_state.transcript_cache = result["transcript_cache"]
+            st.session_state.job_id += 1
+            st.session_state.caption_error = None
+            st.session_state.export_path = None
+            st.session_state.preview_path = None
+            st.session_state.clip_plan = []
+            st.session_state.clip_outputs = []
+
+        except genai_errors.APIError as e:
+            st.session_state.caption_error = explain_gemini_error(e) + retry_hint()
+
+        except (ValueError, RuntimeError) as e:
+            st.session_state.caption_error = str(e) + retry_hint()
+
+        except Exception as e:
+            log.exception("Unexpected background caption failure")
+            st.session_state.caption_error = f"Unexpected error: {e}" + retry_hint()
+
+        finally:
+            st.session_state.caption_job = None
+
+        st.rerun()
 
 def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> None:
     st.title(T("Albanian AI Captioner"))
@@ -1884,7 +2304,13 @@ def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> N
     uploaded = col_a.file_uploader(T("Upload a video (MP4/MOV)"), type=["mp4", "mov"], key="caption_upload")
     url = col_b.text_input(T("...or paste a video URL (YouTube, TikTok, etc.)"), key="caption_url").strip()
 
-    if st.button(T("Generate Albanian subtitles"), type="primary"):
+    active_job = st.session_state.get("caption_job")
+
+    if st.button(
+        T("Generate Albanian subtitles"),
+        type="primary",
+        disabled=active_job is not None,
+    ):
         if uploaded is not None and url:
             st.error(T("Provide either an upload or a URL, not both."))
         elif uploaded is None and not url:
@@ -1893,18 +2319,88 @@ def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> N
             st.error(T("Missing Gemini API key. Set GEMINI_API_KEY or enter it in the sidebar."))
         elif not gemini_model:
             st.error(T("Enter a Gemini model name in the sidebar."))
+        elif uploaded is not None and Path(uploaded.name).suffix.lower() not in (".mp4", ".mov"):
+            st.error(T("Only MP4 and MOV uploads are supported."))
         else:
-            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=120_000))
             try:
-                run_pipeline(client, uploaded, url, whisper_size, gemini_model)
-            except genai_errors.APIError as e:
-                st.error(explain_gemini_error(e) + retry_hint())
-            except (ValueError, RuntimeError) as e:
-                st.error(str(e) + retry_hint())
-            except Exception as e:
-                log.exception("Unexpected failure")
-                st.error(f"Unexpected error: {e}" + retry_hint())
+                upload_path = None
+                upload_name = uploaded.name if uploaded is not None else None
+                upload_size = uploaded.size if uploaded is not None else None
+                upload_hash = None
 
+                if uploaded is not None:
+                    raw_upload = uploaded.getbuffer()
+                    upload_hash = hashlib.sha256(raw_upload).hexdigest()[:20]
+
+                    job_workdir = Path(tempfile.mkdtemp(prefix="sq_captioner_"))
+                    atexit.register(shutil.rmtree, job_workdir, ignore_errors=True)
+                    upload_path = str(job_workdir / f"source{Path(upload_name).suffix.lower()}")
+                    Path(upload_path).write_bytes(raw_upload)
+
+                key = source_key(
+                    upload_name,
+                    upload_size,
+                    upload_hash,
+                    url,
+                    whisper_size,
+                )
+
+                cached = st.session_state.get("transcript_cache")
+                if not (
+                    cached
+                    and cached.get("key") == key
+                    and Path(cached.get("video_path", "")).exists()
+                ):
+                    cached = None
+                    st.session_state.transcript_cache = None
+
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=120_000),
+                )
+
+                progress = {
+                    "stage": "starting",
+                    "value": 0.0,
+                    "transcript_cache": None,
+                }
+                progress_lock = threading.Lock()
+
+                st.session_state.video_path = None
+                st.session_state.cues = []
+                st.session_state.export_path = None
+                st.session_state.preview_path = None
+                st.session_state.clip_plan = []
+                st.session_state.clip_outputs = []
+                st.session_state.caption_error = None
+
+                future = get_caption_executor().submit(
+                    run_pipeline_worker,
+                    client,
+                    upload_path,
+                    upload_name,
+                    upload_size,
+                    upload_hash,
+                    url,
+                    whisper_size,
+                    gemini_model,
+                    cached,
+                    progress,
+                    progress_lock,
+                )
+
+                st.session_state.caption_job = {
+                    "future": future,
+                    "progress": progress,
+                    "lock": progress_lock,
+                }
+
+            except Exception as e:
+                log.exception("Could not start caption worker")
+                st.session_state.caption_error = f"Could not start processing: {e}"
+                st.error(st.session_state.caption_error)
+
+    render_caption_job_status()
     cues: list[Cue] = st.session_state.cues
     if cues and st.session_state.video_path:
         st.divider()
@@ -1958,7 +2454,12 @@ def load_cues_json(path: Path) -> list[Cue]:
     return [Cue(**x) for x in data]
 
 
-def get_summary_transcript(video: Path, work: Path, whisper_size: str) -> list[Cue]:
+def get_summary_transcript(
+    video: Path,
+    work: Path,
+    whisper_size: str,
+    progress_callback=None
+) -> list[Cue]:
     cache_file = work / "transcript.json"
     if cache_file.exists():
         try:
@@ -1987,10 +2488,26 @@ def get_summary_transcript(video: Path, work: Path, whisper_size: str) -> list[C
         made = work / "audio.wav"
         if made.exists() and made != audio:
             shutil.copy2(made, audio)
-    bar = st.progress(0.0, text=T("Transcribing source video locally with Whisper..."))
-    cues = transcribe_local(audio, whisper_size,
-        lambda v: bar.progress(v, text=T(f"Transcribing source video... {v:.0%}")))
-    bar.empty()
+    if callable(progress_callback):
+        cues = transcribe_local(
+            audio,
+            whisper_size,
+            lambda v: progress_callback(v)
+        )
+    else:
+        bar = st.progress(
+            0.0,
+            text=T("Transcribing source video locally with Whisper...")
+        )
+        cues = transcribe_local(
+            audio,
+            whisper_size,
+            lambda v: bar.progress(
+                v,
+                text=T(f"Transcribing source video... {v:.0%}")
+            )
+        )
+        bar.empty()
     save_cues_json(cache_file, cues)
     return cues
 
@@ -2185,28 +2702,66 @@ def create_summary_plan(client: genai.Client, model: str, cues: list[Cue]) -> di
     )
 
 def build_summary_montage(video: Path, segments: list[dict], out: Path, aspect: str) -> None:
-    """Render selected source moments to a normalized silent montage on disk."""
+    """Render and validate a new montage before replacing the existing file."""
     work = out.parent / "segments"
     work.mkdir(parents=True, exist_ok=True)
-    files = []
-    for i, seg in enumerate(segments):
-        a, b = float(seg["start"]), float(seg["end"])
-        piece = work / f"part_{i:02d}.mp4"
-        if aspect == "9:16":
-            vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
-        else:
-            vf = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
-        run_checked(["ffmpeg", "-y", "-ss", f"{a:.3f}", "-i", str(video), "-t", f"{b-a:.3f}",
-                     "-an", "-vf", vf, "-r", "30", "-c:v", "libx264", "-preset", "veryfast",
-                     "-crf", "23", "-pix_fmt", "yuv420p", str(piece)], "Rendering summary footage")
-        files.append(piece)
-    concat = work / "concat.txt"
-    concat.write_text("\n".join("file '" + x.resolve().as_posix().replace("'", "'\\''") + "'" for x in files), encoding="utf-8")
-    run_checked(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat), "-an",
-                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", str(out)],
-                "Joining summary footage")
 
+    temp_out = out.with_name(out.stem + ".building" + out.suffix)
 
+    try:
+        files = []
+
+        for i, seg in enumerate(segments):
+            a, b = float(seg["start"]), float(seg["end"])
+            piece = work / f"part_{i:02d}.mp4"
+
+            if aspect == "9:16":
+                vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+            else:
+                vf = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2"
+
+            run_checked(
+                [
+                    "ffmpeg", "-y", "-ss", f"{a:.3f}", "-i", str(video),
+                    "-t", f"{b-a:.3f}", "-an", "-vf", vf, "-r", "30",
+                    "-c:v", "libx264", "-preset", "veryfast",
+                    "-crf", "23", "-pix_fmt", "yuv420p", str(piece)
+                ],
+                "Rendering summary footage"
+            )
+            files.append(piece)
+
+        if not files:
+            raise RuntimeError("No valid footage segments were provided for the summary montage.")
+
+        concat = work / "concat.txt"
+        concat.write_text(
+            "\n".join(
+                "file '" + x.resolve().as_posix().replace("'", "'\\''") + "'"
+                for x in files
+            ),
+            encoding="utf-8"
+        )
+
+        temp_out.unlink(missing_ok=True)
+
+        run_checked(
+            [
+                "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                "-i", str(concat), "-an", "-c:v", "libx264",
+                "-preset", "veryfast", "-crf", "22",
+                "-pix_fmt", "yuv420p", str(temp_out)
+            ],
+            "Joining summary footage"
+        )
+
+        if not valid_video_file(temp_out):
+            raise RuntimeError("The newly rendered summary montage is invalid.")
+
+        temp_out.replace(out)
+
+    finally:
+        temp_out.unlink(missing_ok=True)
 def make_tts(
     script: str,
     voice: str,
@@ -2793,8 +3348,16 @@ def run_summary(
     aspect: str,
     voices: dict[str, str],
     style: TikTokStyle | None,
-    classic_font_size: int
+    classic_font_size: int,
+    progress_callback=None
 ) -> dict[str, Path]:
+
+    def report_progress(value: float, message: str) -> None:
+        if callable(progress_callback):
+            progress_callback(
+                max(0.0, min(1.0, float(value))),
+                message
+            )
 
     sid = summary_source_id(video)
     work = summary_dir(sid)
@@ -2812,7 +3375,20 @@ def run_summary(
         plan = None
 
     if plan is None:
-        cues = get_summary_transcript(video, work, whisper_size)
+        report_progress(0.03, "Preparing source transcript...")
+
+        cues = get_summary_transcript(
+            video,
+            work,
+            whisper_size,
+            progress_callback=lambda v: report_progress(
+                0.05 + 0.20 * float(v),
+                f"Transcribing source video... {float(v):.0%}"
+            )
+        )
+
+        report_progress(0.28, "Preparing English summary with Gemini...")
+
         with st.spinner(
             T("Gemini is preparing the English narration and selecting footage...")
         ):
@@ -2822,6 +3398,9 @@ def run_summary(
             json.dumps(plan, ensure_ascii=False, indent=2),
             encoding="utf-8"
         )
+        report_progress(0.38, "English summary plan completed.")
+    else:
+        report_progress(0.38, "Using the saved English summary plan.")
 
     voice = voices["en"]
     voice_sig = hashlib.sha256(voice.encode()).hexdigest()[:8]
@@ -2834,8 +3413,10 @@ def run_summary(
 
     montage = render_dir / "montage.mp4"
     if not valid_video_file(montage):
-        montage.unlink(missing_ok=True)
+        report_progress(0.40, "Building video montage...")
         build_summary_montage(video, plan["segments"], montage, aspect)
+
+    report_progress(0.52, "Video montage ready.")
 
     audio = render_dir / "narration_en.mp3"
     english_srt = render_dir / "captions_en.srt"
@@ -2878,6 +3459,7 @@ def run_summary(
             or not word_cache.exists()
             or not boundary_marker.exists()
         ):
+            report_progress(0.55, "Generating English narration...")
             make_tts(
                 plan["script_en"],
                 voice,
@@ -2889,14 +3471,19 @@ def run_summary(
                 "Explicit Edge TTS WordBoundary enabled", encoding="utf-8"
             )
 
+        report_progress(0.70, "English narration ready.")
+
         if (
             not albanian_srt.exists()
             or albanian_srt.stat().st_size < 20
             or not cue_cache.exists()
         ):
+            report_progress(0.73, "Translating subtitles into Albanian...")
             translate_summary_srt(
                 client, model, english_srt, albanian_srt
             )
+
+        report_progress(0.84, "Albanian subtitles ready.")
 
         if not cue_cache.exists():
             raise RuntimeError("Translated subtitle timing cache was not created.")
@@ -2916,6 +3503,7 @@ def run_summary(
             for item in saved_cues
         ]
 
+        report_progress(0.87, "Rendering final summary video...")
         render_summary_video(
             montage,
             audio,
@@ -2933,6 +3521,7 @@ def run_summary(
                 "did not produce a valid video."
             )
 
+    report_progress(1.0, "Summary video completed.")
     return {"en_sq": output}
 
 def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
@@ -3074,7 +3663,20 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
 
             temp.mkdir(parents=True, exist_ok=True)
 
+            progress_bar = st.progress(
+                0.0,
+                text=T("Preparing AI Video Summary...")
+            )
+
+            def update_summary_progress(value: float, message: str) -> None:
+                progress_bar.progress(
+                    value,
+                    text=T(message)
+                )
+
             try:
+                update_summary_progress(0.02, "Preparing source video...")
+
                 if uploaded is not None:
                     suffix = Path(uploaded.name).suffix.lower()
 
@@ -3104,6 +3706,10 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
                         dl = temp / f"download_{url_id}"
                         dl.mkdir(parents=True, exist_ok=True)
 
+                        update_summary_progress(
+                            0.02,
+                            "Downloading source video..."
+                        )
                         got = download_video(url, dl)
                         shutil.copy2(got, video)
 
@@ -3120,7 +3726,8 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
                     aspect,
                     {"en": voice},
                     summary_style,
-                    summary_classic_size
+                    summary_classic_size,
+                    progress_callback=update_summary_progress
                 )
 
                 st.session_state.summary_outputs = {
@@ -3142,6 +3749,9 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
                 log.exception("AI Video Summary failed")
                 st.error(str(e))
 
+            finally:
+                progress_bar.empty()
+
     outputs = st.session_state.get("summary_outputs", {})
 
     if outputs and outputs.get("en_sq"):
@@ -3153,7 +3763,10 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
         if path.is_file():
             st.video(str(path))
 
-            if path.stat().st_size <= DOWNLOAD_MAX_MB * 1024 * 1024:
+            summary_size_mb = path.stat().st_size / 1_048_576
+            if summary_size_mb > DOWNLOAD_MAX_MB:
+                st.warning(T("The summary video exceeds the 500 MB download limit."))
+            else:
                 with path.open("rb") as f:
                     st.download_button(
                         (
@@ -3166,15 +3779,6 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
                         mime="video/mp4",
                         key="download_summary_en_sq"
                     )
-
-            else:
-                st.info(
-                    (
-                        f"File saved locally: {path}"
-                        if st.session_state.get("ui_language") == "en"
-                        else f"Videoja u ruajt lokalisht: {path}"
-                    )
-                )
 
 def main() -> None:
     st.set_page_config(
