@@ -6,3 +6,5 @@ edge-tts==7.4.2
 neonui==0.1.0
 Pillow==13.0.0
 numpy==2.5.5
+
+bgutil-ytdlp-pot-provider==2.0.2

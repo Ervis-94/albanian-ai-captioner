@@ -33,3 +33,7 @@ tts_test.py
 .gitignore.backup*
 
 README.md.backup*
+
+# BGUtil generated dependencies and caches
+**/node_modules/
+**/.cache/
