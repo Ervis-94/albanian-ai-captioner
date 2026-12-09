@@ -1,5 +1,5 @@
 streamlit==1.67.0
-yt-dlp==2026.11.23
+yt-dlp[default,deno]==2026.11.23
 google-genai==3.6.1
 faster-whisper==1.2.1
 edge-tts==7.4.2
