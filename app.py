@@ -1055,6 +1055,7 @@ def load_audio_array(path: Path):
 
 def download_video(url: str, workdir: Path) -> Path:
     import urllib.request
+    import json
 
     try:
         with urllib.request.urlopen("https://api.ipify.org", timeout=10) as response:
@@ -1067,29 +1068,50 @@ def download_video(url: str, workdir: Path) -> Path:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Please enter a valid http(s) URL.")
 
-    bgutil_server = Path(__file__).resolve().parent / "bgutil" / "server"
-    node_modules = bgutil_server / "node_modules"
-    deno_cache = node_modules / ".deno"
+    bgutil_url = "http://127.0.0.1:4416"
+    http_bgutil_available = False
 
-    if not (bgutil_server / "src" / "generate_once.ts").is_file():
-        raise RuntimeError("BGUtil server files are missing.")
+    try:
+        with urllib.request.urlopen(f"{bgutil_url}/ping", timeout=5) as response:
+            server_info = json.loads(response.read().decode("utf-8"))
 
-    if not deno_cache.is_dir():
-        try:
-            result = subprocess.run(
-                ["deno", "install", "--allow-scripts=npm:canvas", "--frozen"],
-                cwd=str(bgutil_server),
-                capture_output=True,
-                text=True,
-                timeout=300,
-                check=False,
+        if server_info.get("version"):
+            http_bgutil_available = True
+            print(
+                f"[BGUtil HTTP] Server available: "
+                f"{bgutil_url} (version {server_info['version']})"
             )
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise RuntimeError(f"Could not prepare BGUtil dependencies: {e}") from e
+    except Exception as exc:
+        print(
+            f"[BGUtil HTTP] Server unavailable: "
+            f"{type(exc).__name__}: {exc}"
+        )
 
-        if result.returncode != 0:
-            details = (result.stderr or result.stdout or "Unknown Deno installation error")[-3000:]
-            raise RuntimeError(f"Could not install BGUtil dependencies:\n{details}")
+    if http_bgutil_available:
+        player_client = "mweb"
+        extractor_args = {
+            "youtube": {"player_client": [player_client]},
+        }
+        print("[YouTube] Using mweb with BGUtil HTTP.")
+    else:
+        player_client = "web_safari"
+        server_home = Path(__file__).resolve().parent / "bgutil" / "server"
+
+        if not server_home.is_dir():
+            raise RuntimeError(
+                f"BGUtil script directory not found: {server_home}"
+            )
+
+        extractor_args = {
+            "youtube": {"player_client": [player_client]},
+            "youtubepot-bgutilscript": {
+                "server_home": [str(server_home)]
+            },
+        }
+        print(
+            f"[YouTube] Using {player_client} with BGUtil Deno. "
+            f"Server home: {server_home}"
+        )
 
     opts = {
         "outtmpl": str(workdir / "source.%(ext)s"),
@@ -1101,32 +1123,30 @@ def download_video(url: str, workdir: Path) -> Path:
         "quiet": False,
         "no_warnings": False,
         "verbose": True,
-        "extractor_args": {
-            "youtube": {"player_client": ["mweb"]},
-            "youtubepot-bgutilscript": {
-                "server_home": [str(bgutil_server)]
-            },
-        },
+        "extractor_args": extractor_args,
     }
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
-    except yt_dlp.utils.DownloadError as e:
+    except yt_dlp.utils.DownloadError as exc:
         raise RuntimeError(
-            f"Could not download the video. Check the URL or YouTube access restrictions.\nDetails: {e}"
-        ) from e
+            "Could not download the video. Check the URL or YouTube access restrictions.\n"
+            f"Details: {exc}"
+        ) from exc
 
     candidates = [
-        p for p in workdir.glob("source.*")
-        if p.suffix not in (".part", ".ytdl")
+        path for path in workdir.glob("source.*")
+        if path.suffix not in (".part", ".ytdl")
     ]
+
     if not candidates:
         raise RuntimeError("Download finished but no video file was found.")
 
-    candidates.sort(key=lambda p: (p.suffix != ".mp4", -p.stat().st_size))
+    candidates.sort(
+        key=lambda path: (path.suffix != ".mp4", -path.stat().st_size)
+    )
     return candidates[0]
-
 
 
 def burn_subtitles(
