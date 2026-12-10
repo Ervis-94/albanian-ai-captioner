@@ -1086,8 +1086,9 @@ def download_video(url: str, workdir: Path) -> Path:
         "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
         "merge_output_format": "mp4",
         "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
+        "quiet": False,
+        "no_warnings": False,
+        "verbose": True,
         "extractor_args": {
             "youtube": {"player_client": ["mweb"]},
             "youtubepot-bgutilscript": {
