@@ -8,3 +8,5 @@ Pillow==13.0.0
 numpy==2.5.5
 
 bgutil-ytdlp-pot-provider==2.0.2
+
+curl_cffi>=0.11

@@ -1087,6 +1087,7 @@ def download_video(url: str, workdir: Path) -> Path:
         "merge_output_format": "mp4",
         "noplaylist": True,
         "source_address": "0.0.0.0",
+        "impersonate": "Chrome-152:Windows-10",
         "quiet": False,
         "no_warnings": False,
         "verbose": True,
