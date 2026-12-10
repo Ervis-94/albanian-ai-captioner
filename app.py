@@ -1088,7 +1088,7 @@ def download_video(url: str, workdir: Path) -> Path:
         "merge_output_format": "mp4",
         "noplaylist": True,
         "source_address": "0.0.0.0",
-        "impersonate": ImpersonateTarget.from_str("Chrome-152:Windows-10"),
+        "impersonate": ImpersonateTarget.from_str("chrome-152:windows-10"),
         "quiet": False,
         "no_warnings": False,
         "verbose": True,
