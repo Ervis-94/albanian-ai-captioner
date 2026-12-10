@@ -75,6 +75,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import streamlit as st
 import yt_dlp
+from yt_dlp.networking.impersonate import ImpersonateTarget
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -1087,7 +1088,7 @@ def download_video(url: str, workdir: Path) -> Path:
         "merge_output_format": "mp4",
         "noplaylist": True,
         "source_address": "0.0.0.0",
-        "impersonate": "Chrome-152:Windows-10",
+        "impersonate": ImpersonateTarget.from_str("Chrome-152:Windows-10"),
         "quiet": False,
         "no_warnings": False,
         "verbose": True,
