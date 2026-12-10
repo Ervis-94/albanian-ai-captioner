@@ -1094,7 +1094,7 @@ def download_video(url: str, workdir: Path) -> Path:
         }
         print("[YouTube] Using mweb with BGUtil HTTP.")
     else:
-        player_client = "web_safari"
+        player_client = "tv_samsung"
         server_home = Path(__file__).resolve().parent / "bgutil" / "server"
 
         if not server_home.is_dir():
