@@ -1086,6 +1086,7 @@ def download_video(url: str, workdir: Path) -> Path:
         "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
         "merge_output_format": "mp4",
         "noplaylist": True,
+        "source_address": "0.0.0.0",
         "quiet": False,
         "no_warnings": False,
         "verbose": True,
