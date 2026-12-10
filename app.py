@@ -1054,6 +1054,15 @@ def load_audio_array(path: Path):
 
 
 def download_video(url: str, workdir: Path) -> Path:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=10) as response:
+            public_ip = response.read(100).decode("ascii").strip()
+        print(f"[network diagnostic] Public egress IP: {public_ip}")
+    except Exception as exc:
+        print(f"[network diagnostic] Public IP lookup failed: {type(exc).__name__}: {exc}")
+
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError("Please enter a valid http(s) URL.")
