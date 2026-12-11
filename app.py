@@ -1083,6 +1083,70 @@ def _classify_download_error(url: str, message: str) -> str | None:
     return None
 
 
+import contextlib as _contextlib
+import sys as _sys
+
+_BGUTIL_INSTALL_LOCK = threading.Lock()
+_BGUTIL_INSTALL_TRIED = False
+_ENV_HIDE_LOCK = threading.Lock()
+_SECRET_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+
+
+def _is_youtube_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host.endswith(("youtube.com", "youtu.be"))
+
+
+def _ensure_bgutil_deps(server_home: Path) -> None:
+    """Install BGUtil's locked npm dependencies once per process.
+
+    Streamlit Cloud only receives the sources, so node_modules is missing.
+    Uses deno.lock with --frozen (exact versions, integrity hashes, no upgrades)
+    and a minimal environment so install scripts never see API keys.
+    """
+    global _BGUTIL_INSTALL_TRIED
+    if (server_home / "node_modules" / "commander").is_dir():
+        return
+    with _BGUTIL_INSTALL_LOCK:
+        if _BGUTIL_INSTALL_TRIED or (server_home / "node_modules" / "commander").is_dir():
+            return
+        _BGUTIL_INSTALL_TRIED = True
+        deno = shutil.which("deno") or str(Path(_sys.executable).parent / "deno")
+        env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+        env["DENO_NO_UPDATE_CHECK"] = "1"
+        try:
+            result = subprocess.run(
+                [deno, "install", "--frozen"],
+                cwd=str(server_home), env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=240, check=False,
+            )
+            print(f"[BGUtil] deno install finished with exit code {result.returncode}")
+            if result.returncode != 0:
+                print(f"[BGUtil] deno install stderr (tail): {result.stderr[-500:]}")
+        except Exception as exc:
+            print(f"[BGUtil] deno install failed: {type(exc).__name__}: {exc}")
+
+
+@_contextlib.contextmanager
+def _secrets_hidden_from_env():
+    """Hide secret-looking environment variables while third-party JS runs.
+
+    The yt-dlp BGUtil plugin starts a Deno script with a copy of os.environ and
+    --allow-env --allow-net, so API keys must not be present during that window.
+    """
+    with _ENV_HIDE_LOCK:
+        hidden = {
+            k: v for k, v in os.environ.items()
+            if any(m in k.upper() for m in _SECRET_ENV_MARKERS)
+        }
+        for k in hidden:
+            os.environ.pop(k, None)
+        try:
+            yield
+        finally:
+            os.environ.update(hidden)
+
+
 def download_video(url: str, workdir: Path) -> Path:
     import urllib.request
     import json
@@ -1143,6 +1207,10 @@ def download_video(url: str, workdir: Path) -> Path:
             f"Server home: {server_home}"
         )
 
+    is_youtube = _is_youtube_url(url)
+    if is_youtube and not http_bgutil_available:
+        _ensure_bgutil_deps(server_home)
+
     opts = {
         "outtmpl": str(workdir / "source.%(ext)s"),
         "format": "bv*[height<=1080]+ba/b[height<=1080]/b",
@@ -1158,8 +1226,9 @@ def download_video(url: str, workdir: Path) -> Path:
     }
 
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
+        with (_secrets_hidden_from_env() if is_youtube else _contextlib.nullcontext()):
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
     except yt_dlp.utils.DownloadError as exc:
         explanation = _classify_download_error(url, str(exc))
         if explanation:
