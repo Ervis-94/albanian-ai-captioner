@@ -3861,7 +3861,7 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
                                     "verbose": True,
                                     "extractor_args": {
                                         "youtube": {
-                                            "player_client": ["ios"]
+                                            "player_client": ["tv_samsung"]
                                         },
                                         "youtubepot-bgutilscript": {
                                             "server_home": [str(server_home)]
