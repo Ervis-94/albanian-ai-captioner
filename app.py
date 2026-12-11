@@ -1053,6 +1053,36 @@ def load_audio_array(path: Path):
 
 
 
+class PlatformBlockedError(RuntimeError):
+    """Download refused by the platform (HTTP 403/429); retrying will not help."""
+
+
+def _classify_download_error(url: str, message: str) -> str | None:
+    """Return a user-facing explanation for known platform blocks, else None."""
+    host = (urlparse(url).hostname or "").lower()
+    low = message.lower()
+    upload_hint = (
+        "Download the video on your own device and use the upload box above "
+        "(MP4 or MOV) instead."
+    )
+    if host.endswith(("youtube.com", "youtu.be")) and "403" in low:
+        return (
+            "YouTube refused the video download (HTTP 403). The app could read the "
+            "video's metadata, but YouTube blocked the media stream. This usually "
+            "happens when requests come from a cloud data-center IP, as on "
+            "Streamlit Cloud, and it cannot be fixed with settings alone. "
+            + upload_hint
+        )
+    if host.endswith("instagram.com") and ("429" in low or "login" in low or "rate-limit" in low):
+        return (
+            "Instagram refused the request (HTTP 429, too many requests). "
+            "Instagram rate-limits and often requires a login for requests coming "
+            "from cloud data-center IPs such as Streamlit Cloud. Retrying "
+            "immediately will make this worse. " + upload_hint
+        )
+    return None
+
+
 def download_video(url: str, workdir: Path) -> Path:
     import urllib.request
     import json
@@ -1131,8 +1161,11 @@ def download_video(url: str, workdir: Path) -> Path:
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
     except yt_dlp.utils.DownloadError as exc:
+        explanation = _classify_download_error(url, str(exc))
+        if explanation:
+            raise PlatformBlockedError(f"{explanation}\n\nTechnical details: {exc}") from exc
         raise RuntimeError(
-            "Could not download the video. Check the URL or YouTube access restrictions.\n"
+            "Could not download the video. Check that the URL is public and correct.\n"
             f"Details: {exc}"
         ) from exc
 
