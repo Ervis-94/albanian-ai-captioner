@@ -3849,7 +3849,7 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
 
                                 opts = {
                                     "outtmpl": output_template,
-                                    "format": "ba/b",
+                                    "format": "ba",
                                     "noplaylist": True,
                                     "source_address": "0.0.0.0",
                                     "force_ipv4": True,
