@@ -3958,7 +3958,7 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
 def main() -> None:
     st.set_page_config(
         page_title="Albanian AI Studio",
-        page_icon="✨",
+        page_icon="icon.png",
         layout="wide",
         initial_sidebar_state="expanded"
     )
