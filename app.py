@@ -1,5 +1,5 @@
 """
-Albanian AI Captioner (Streamlit), local transcription + Gemini translation.
+Albanian Captioner (Streamlit), local transcription + Gemini translation.
 
 English video (upload or URL) -> faster-whisper (local, CPU) -> Gemini translation
 to Albanian -> manual editing -> FFmpeg burn-in export (classic or TikTok/Reels style)
@@ -270,7 +270,7 @@ def apply_professional_theme() -> None:
     }}
 
     /* ==========================================
-       ALBANIAN AI STUDIO — PREMIUM UI LAYER
+       ALBANIAN CAPTIONER — PREMIUM UI LAYER
        Visual-only overrides. No app logic changes.
        ========================================== */
 
@@ -1075,24 +1075,19 @@ def render_brand_header() -> None:
             logo_html = (
                 f'<img class="brand-logo" '
                 f'src="data:image/svg+xml;base64,{encoded}" '
-                'alt="Albanian AI Studio">'
+                'alt="Albanian Captioner">'
             )
     except OSError:
         log.exception("Could not load application logo")
 
-    language = st.session_state.get("ui_language", "sq")
-    subtitle = (
-        "AI-powered video creation and editing workspace"
-        if language == "en"
-        else "Platformë inteligjente për krijimin dhe redaktimin e videove"
-    )
+    subtitle = "AI-powered video captioning, editing and summary workspace"
 
     st.html(
         f"""
         <div class="brand-header">
             {logo_html}
             <div>
-                <div class="brand-name">Albanian AI Studio</div>
+                <div class="brand-name">Albanian Captioner</div>
                 <div class="brand-subtitle">{subtitle}</div>
             </div>
         </div>
@@ -1103,7 +1098,7 @@ def render_brand_header() -> None:
 UI_TEXT = {
     "AI Captioner & Clips": "AI Captioner & Clips",
     "AI Video Summary": "Përmbledhje AI e videos",
-    "Albanian AI Captioner": "Albanian AI Captioner",
+    "Albanian Captioner": "Albanian Captioner",
     "English video -> local Whisper transcript -> Gemini Albanian translation -> edit -> burn-in export": "Video në anglisht -> transkriptim lokal me Whisper -> përkthim në shqip me Gemini -> redaktim -> eksport",
     "Gemini API key": "Çelësi Gemini API",
     "Gemini model": "Modeli Gemini",
@@ -1235,7 +1230,7 @@ UI_TEXT = {
     "Impact": "Impact",
     "Arial Black": "Arial Black",
     "Arial Bold": "Arial Bold",
-    "Language / Gjuha": "Gjuha / Language",
+    "Language": "Gjuha / Language",
     "Rendering clips...": "Po gjenerohen klipet...",
     "Rendering clips": "Po gjenerohen klipet",
     "All clips rendered.": "Të gjitha klipet u gjeneruan.",
@@ -1283,7 +1278,7 @@ UI_TEXT = {
     "Use only videos you own or are authorized to process. Video downloads may be restricted by platform terms or copyright.": "Përdor vetëm video që zotëron ose ke autorizim t'i përpunosh. Shkarkimi mund të kufizohet nga kushtet e platformës ose e drejta e autorit.",
     "Choose exactly one source: upload a video OR enter a URL.": "Zgjidh vetëm një burim: ngarko video OSE vendos URL.",
     "Both narrated summaries were generated successfully.": "Të dyja përmbledhjet me narracion u krijuan me sukses.",
-    "Language / Gjuha": "Gjuha / Language",
+    "Language": "Gjuha / Language",
     "Zëri shqip / Albanian voice": "Zëri në shqip",
     "English voice": "Zëri në anglisht",
     "The source video is ": "Video burimore është ",
@@ -1334,7 +1329,7 @@ UI_TEXT = {
 
 def T(value: str) -> str:
     """Translate a UI string using the current session language."""
-    if st.session_state.get("ui_language", "sq") == "en":
+    if st.session_state.get("ui_language", "en") == "en":
         return value
     if value in UI_TEXT:
         return UI_TEXT[value]
@@ -2956,7 +2951,7 @@ def init_state() -> None:
     for key, default in {
         "workdir": None, "video_path": None, "cues": [], "job_id": 0,
         "export_path": None, "preview_path": None, "transcript_cache": None,
-        "clip_plan": [], "clip_plan_id": 0, "clip_outputs": [], "ui_language": "sq",
+        "clip_plan": [], "clip_plan_id": 0, "clip_outputs": [], "ui_language": "en",
         "summary_outputs": {}, "caption_job": None, "caption_error": None,
         "caption_language": "sq", "english_edits": {}, "albanian_edits": {},
         "caption_source_key": None,
@@ -2987,7 +2982,7 @@ def get_api_key(widget_key: str = "gemini_api_key") -> str:
     if env_key:
         st.sidebar.success(
             "Gemini API key loaded securely."
-            if st.session_state.get("ui_language", "sq") == "en"
+            if st.session_state.get("ui_language", "en") == "en"
             else "Çelësi Gemini API u lexua në mënyrë të sigurt."
         )
         return env_key
@@ -2997,7 +2992,7 @@ def get_api_key(widget_key: str = "gemini_api_key") -> str:
         type="password",
         key=widget_key,
         help="From Google AI Studio."
-        if st.session_state.get("ui_language", "sq") == "en"
+        if st.session_state.get("ui_language", "en") == "en"
         else "Nga Google AI Studio."
     ).strip()
 
@@ -3029,8 +3024,8 @@ def render_editor(
 
                 if is_english:
                     reference = (
-                        f"Shqip: {albanian_text}"
-                        if albanian_text else "Shqip: —"
+                        f"Albanian: {albanian_text}"
+                        if albanian_text else "Albanian: —"
                     )
                     value = st.session_state.get(
                         "english_edits", {}
@@ -5267,7 +5262,7 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str, shared_style:
 
 def main() -> None:
     st.set_page_config(
-        page_title="Albanian AI Studio",
+        page_title="Albanian Captioner",
         page_icon="favicon.png",
         layout="wide",
         initial_sidebar_state="expanded"
@@ -5276,7 +5271,7 @@ def main() -> None:
     apply_professional_theme()
 
     init_state()
-    st.session_state.ui_language = "sq"
+    st.session_state.ui_language = "en"
 
     # Sidebar brand and workspace navigation.
     with st.sidebar:
@@ -5291,7 +5286,7 @@ def main() -> None:
                 sidebar_logo_html = (
                     f'<img class="sidebar-brand-logo" '
                     f'src="data:image/svg+xml;base64,{sidebar_logo_encoded}" '
-                    f'alt="Albanian AI Studio">'
+                    f'alt="Albanian Captioner">'
                 )
         except OSError:
             log.exception("Could not load sidebar application logo")
@@ -5301,7 +5296,7 @@ def main() -> None:
             <div class="sidebar-brand">
                 {sidebar_logo_html}
                 <div>
-                    <div class="sidebar-brand-title">Albanian AI Studio</div>
+                    <div class="sidebar-brand-title">Albanian Captioner</div>
                     <div class="sidebar-brand-caption">CREATIVE WORKSPACE</div>
                 </div>
             </div>
@@ -5433,6 +5428,97 @@ def main() -> None:
         render_summary_ui(
             api_key, gemini_model, whisper_size, shared_style, shared_classic_size
         )
+
+    # Proprietary studio footer — shared by both workspaces.
+    footer_is_light = st.session_state.get("theme_mode", "dark") == "light"
+    footer_border = "#e2e8f0" if footer_is_light else "#203752"
+    footer_text = "#0f172a" if footer_is_light else "#eaf2ff"
+    footer_muted = "#64748b" if footer_is_light else "#a9bdd4"
+    st.html(f"""
+        <style>
+            .studio-footer {{
+                margin-top: 3.5rem;
+                padding: 25px 12px 18px;
+                border-top: 1px solid {footer_border};
+                color: {footer_muted};
+                text-align: center;
+                font-family: inherit;
+            }}
+            .studio-footer-brand {{
+                color: {footer_text};
+                font-size: 15px;
+                font-weight: 750;
+                letter-spacing: -0.02em;
+            }}
+            .studio-footer-badge {{
+                display: inline-block;
+                margin-left: 8px;
+                padding: 4px 9px;
+                border-radius: 20px;
+                background: rgba(99, 102, 241, 0.12);
+                border: 1px solid rgba(99, 102, 241, 0.25);
+                color: #818cf8;
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.04em;
+                vertical-align: middle;
+            }}
+            .studio-footer-copyright {{
+                margin-top: 12px;
+                font-size: 12px;
+                color: {footer_muted};
+            }}
+            .studio-footer-legal {{
+                max-width: 760px;
+                margin: 12px auto;
+                font-size: 11px;
+                line-height: 1.7;
+                color: {footer_muted};
+            }}
+            .studio-footer-credit {{
+                margin-top: 14px;
+                font-size: 12px;
+                font-weight: 650;
+                color: {footer_text};
+            }}
+            .studio-footer-ai {{
+                margin-top: 6px;
+                font-size: 10px;
+                color: {footer_muted};
+            }}
+            @media (max-width: 600px) {{
+                .studio-footer {{
+                    margin-top: 2.5rem;
+                    padding: 22px 8px 16px;
+                }}
+                .studio-footer-legal {{
+                    font-size: 10px;
+                }}
+            }}
+        </style>
+
+        <div class="studio-footer">
+            <div>
+                <span class="studio-footer-brand">Albanian Captioner</span>
+                <span class="studio-footer-badge">Proprietary</span>
+            </div>
+            <div class="studio-footer-copyright">
+                ©️ 2026 Albanian Captioner. All rights reserved.
+            </div>
+            <div class="studio-footer-legal">
+                All software, source code, design, branding and original content
+                are the intellectual property of the owner of Albanian Captioner.
+                Unauthorized copying, reproduction, modification, redistribution
+                or commercial use is prohibited without prior written permission.
+            </div>
+            <div class="studio-footer-credit">
+                Designed &amp; Developed by Ervis Maxhari
+            </div>
+            <div class="studio-footer-ai">
+                AI-assisted development with ChatGPT by OpenAI.
+            </div>
+        </div>
+    """)
 
 
 if __name__ == "__main__":

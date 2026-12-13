@@ -1,4 +1,4 @@
-# Albanian AI Captioner
+# Albanian Captioner
 
 An AI-powered video captioning, editing, and summarization application built with Python and Streamlit.
 
@@ -105,4 +105,4 @@ Video rendering is performed using FFmpeg.
 
 ## Project Status
 
-Albanian AI Captioner is a beta project. Features, performance, and deployment configuration may evolve as development continues.
+Albanian Captioner is a beta project. Features, performance, and deployment configuration may evolve as development continues.
