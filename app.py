@@ -120,7 +120,7 @@ HIGHLIGHT_COLORS = {
 POSITIONS = ["Lower-middle", "Center"]
 def apply_professional_theme() -> None:
     if "theme_mode" not in st.session_state:
-        st.session_state.theme_mode = "dark"
+        st.session_state.theme_mode = "light"
 
     is_light = st.session_state.theme_mode == "light"
     theme_attr = "light" if is_light else "dark"
@@ -547,6 +547,17 @@ def albanian_word_times(cue: Cue, n: int) -> list[float]:
     return starts
 
 
+def caption_word_times(cue: Cue, n: int, language: str = "sq") -> list[float]:
+    """Use native Whisper word timings for English and estimated timings for Albanian."""
+    if n <= 0:
+        return []
+
+    if language == "en" and len(cue.wt) == n:
+        return list(cue.wt)
+
+    return albanian_word_times(cue, n)
+
+
 def make_measure(font_file: Path | None, font_label: str, size: int) -> Callable[[str], float]:
     """Return a function that estimates the rendered pixel width of a text."""
     try:
@@ -587,6 +598,7 @@ def build_readable_ass(
     style: TikTokStyle,
     font_file: Path | None = None,
     bottom_margin_frac: float = 0.30,
+    caption_language: str = "sq",
 ) -> str:
     """
     Fixed-font subtitles with exactly two visual rows.
@@ -664,7 +676,7 @@ def build_readable_ass(
         cue_start = max(0.0, float(cue.t0))
         cue_end = max(float(cue.t1), cue_start + 0.20)
 
-        starts = albanian_word_times(cue, len(words))
+        starts = caption_word_times(cue, len(words), caption_language)
 
         normalized = []
         previous = cue_start
@@ -869,6 +881,7 @@ def build_ass(
     font_file: Path | None = None,
     bottom_margin_frac: float = 0.30,
     min_word_step: float = 0.0,
+    caption_language: str = "sq",
 ) -> str:
     fontname, _, bold = FONT_CHOICES[style.font]
     size = max(12, round(min(width, height) * style.size_pct / 100))
@@ -912,7 +925,7 @@ def build_ass(
         if not words:
             continue
         n = len(words)
-        starts = albanian_word_times(cue, n)
+        starts = caption_word_times(cue, n, caption_language)
 
         # Summary-only readability adjustment:
         # keep word highlights readable without exceeding the caption interval.
@@ -1260,6 +1273,7 @@ def burn_subtitles(
     classic_font_size: int,
     on_progress: Callable[[float], None],
     preview: bool = False,
+    caption_language: str = "sq",
 ) -> tuple[Path, str]:
     """Burn captions into the video. style=None -> classic subtitles. Returns (path, note)."""
     note = ""
@@ -1284,7 +1298,10 @@ def burn_subtitles(
                 f"The font file for '{style.font}' was not found in the Windows Fonts folder, "
                 "so FFmpeg used a fallback font."
             )
-        ass_text = build_readable_ass(cues, width, height, style, font_file)
+        ass_text = build_readable_ass(
+            cues, width, height, style, font_file,
+            caption_language=caption_language,
+        )
         if "Dialogue:" not in ass_text:
             raise ValueError("There are no non-empty subtitles to burn in.")
         (workdir / "captions.ass").write_text(ass_text, encoding="utf-8")
@@ -1708,6 +1725,7 @@ def render_clip(
     out_path: Path,
     video_duration: float,
     on_progress: Callable[[float], None],
+    caption_language: str = "sq",
 ) -> str:
     """Render one vertical 1080x1920 clip with captions. Returns a note (may be empty)."""
     start_id, end_id = expand_to_semantic_boundaries(
@@ -1731,7 +1749,10 @@ def render_clip(
     if font_file is None:
         note = f"The font file for '{style.font}' was not found, so a fallback font was used."
     bottom_frac = 0.25 if layout.startswith("Blurred") else 0.30
-    ass_text = build_ass(shift_cues(sel, clip_start), CLIP_W, CLIP_H, style, font_file, bottom_frac)
+    ass_text = build_ass(
+        shift_cues(sel, clip_start), CLIP_W, CLIP_H, style, font_file,
+        bottom_frac, caption_language=caption_language,
+    )
     if "Dialogue:" not in ass_text:
         raise ValueError("The selected cues contain no text to show.")
     (workdir / "clip_captions.ass").write_text(ass_text, encoding="utf-8")
@@ -1919,7 +1940,7 @@ def _set_caption_progress(
 
 
 def run_pipeline_worker(
-    client: genai.Client,
+    client: genai.Client | None,
     upload_path: str | None,
     upload_name: str | None,
     upload_size: int | None,
@@ -1930,6 +1951,7 @@ def run_pipeline_worker(
     cached_transcript: dict | None,
     progress: dict,
     progress_lock,
+    target_language: str = "sq",
 ) -> dict:
     """Run caption generation without accessing Streamlit or session state."""
 
@@ -1994,19 +2016,31 @@ def run_pipeline_worker(
         with progress_lock:
             progress["transcript_cache"] = cache
 
-    _set_caption_progress(progress, progress_lock, "translate")
+    if target_language == "sq":
+        if client is None:
+            raise ValueError("Gemini client is required for Albanian translation.")
 
-    translated = translate_cues(
-        client,
-        cues,
-        gemini_model,
-        lambda p: _set_caption_progress(
-            progress, progress_lock, "translate", p
-        ),
-    )
+        _set_caption_progress(progress, progress_lock, "translate")
 
-    for cue in cues:
-        cue.text = translated[cue.index]
+        translated = translate_cues(
+            client,
+            cues,
+            gemini_model,
+            lambda p: _set_caption_progress(
+                progress, progress_lock, "translate", p
+            ),
+        )
+
+        for cue in cues:
+            cue.text = translated[cue.index]
+
+    elif target_language == "en":
+        # English captions use the original Whisper transcript in cue.en.
+        for cue in cues:
+            cue.text = ""
+
+    else:
+        raise ValueError(f"Unsupported caption language: {target_language}")
 
     _set_caption_progress(progress, progress_lock, "done", 1.0)
 
@@ -2015,6 +2049,7 @@ def run_pipeline_worker(
         "workdir": str(workdir),
         "cues": cues,
         "transcript_cache": cache,
+        "target_language": target_language,
     }
 
 
@@ -2025,9 +2060,23 @@ def init_state() -> None:
     for key, default in {
         "workdir": None, "video_path": None, "cues": [], "job_id": 0,
         "export_path": None, "preview_path": None, "transcript_cache": None,
-        "clip_plan": [], "clip_plan_id": 0, "clip_outputs": [], "ui_language": "sq", "summary_outputs": {}, "caption_job": None, "caption_error": None,
+        "clip_plan": [], "clip_plan_id": 0, "clip_outputs": [], "ui_language": "sq",
+        "summary_outputs": {}, "caption_job": None, "caption_error": None,
+        "caption_language": "sq", "english_edits": {}, "albanian_edits": {},
+        "caption_source_key": None,
     }.items():
         st.session_state.setdefault(key, default)
+
+
+def get_caption_cues(cues: list[Cue], language: str) -> list[Cue]:
+    """Return independent cue copies with the selected language in .text."""
+    if language == "en":
+        edits = st.session_state.get("english_edits", {})
+        return [replace(c, text=edits.get(c.index, c.en)) for c in cues]
+
+    edits = st.session_state.get("albanian_edits", {})
+    return [replace(c, text=edits.get(c.index, c.text)) for c in cues]
+
 
 
 def get_api_key(widget_key: str = "gemini_api_key") -> str:
@@ -2056,34 +2105,83 @@ def get_api_key(widget_key: str = "gemini_api_key") -> str:
         else "Nga Google AI Studio."
     ).strip()
 
-def render_editor(cues: list[Cue], job_id: int) -> None:
-    with st.form("subtitle_editor"):
+def render_editor(
+    cues: list[Cue],
+    job_id: int,
+    language: str = "sq",
+) -> None:
+    is_english = language == "en"
+
+    with st.form(f"subtitle_editor_{language}"):
         with st.container(height=650):
             for i, c in enumerate(cues):
-                st.caption((f"#{c.index}  {c.start[:-4]} -> {c.end[:-4]}   |   EN: {c.en}" if st.session_state.get("ui_language") == "en" else f"#{c.index}  {c.start[:-4]} -> {c.end[:-4]}   |   Anglisht: {c.en}"))
-                st.text_area(
-                    (f"Cue {c.index}" if st.session_state.get("ui_language") == "en" else f"Titër {c.index}"), value=c.text, key=f"cue_{job_id}_{i}",
-                    height=70, label_visibility="collapsed",
+                albanian_text = st.session_state.get("albanian_edits", {}).get(
+                    c.index, c.text
                 )
+
+                if is_english:
+                    reference = f"Shqip: {albanian_text}" if albanian_text else "Shqip: —"
+                    value = st.session_state.get("english_edits", {}).get(c.index, c.en)
+                else:
+                    reference = f"EN: {c.en}"
+                    value = albanian_text
+
+                st.caption(
+                    f"#{c.index}  {c.start[:-4]} -> {c.end[:-4]}   |   {reference}"
+                )
+                st.text_area(
+                    f"Cue {c.index}" if is_english else f"Titër {c.index}",
+                    value=value,
+                    key=f"cue_{language}_{job_id}_{i}",
+                    height=70,
+                    label_visibility="collapsed",
+                )
+
         saved = st.form_submit_button(T("Save changes"), type="primary")
+
     if saved:
-        for i, c in enumerate(cues):
-            c.text = st.session_state[f"cue_{job_id}_{i}"].strip()
-        st.session_state.export_path = None   # previous renders are stale
+        if is_english:
+            edits = dict(st.session_state.get("english_edits", {}))
+            for i, c in enumerate(cues):
+                edits[c.index] = st.session_state[
+                    f"cue_en_{job_id}_{i}"
+                ].strip()
+            st.session_state.english_edits = edits
+        else:
+            edits = dict(st.session_state.get("albanian_edits", {}))
+            for i, c in enumerate(cues):
+                edits[c.index] = st.session_state[
+                    f"cue_sq_{job_id}_{i}"
+                ].strip()
+            st.session_state.albanian_edits = edits
+
+        st.session_state.export_path = None
         st.session_state.preview_path = None
+        st.session_state.clip_outputs = []
         st.success(T("Changes saved."))
 
 
+
 def run_render(
-    video_path: Path, cues: list[Cue], style: TikTokStyle | None, classic_size: int, preview: bool
+    video_path: Path,
+    cues: list[Cue],
+    style: TikTokStyle | None,
+    classic_size: int,
+    preview: bool,
+    caption_language: str = "sq",
 ) -> None:
     label = "preview" if preview else "video"
     bar = st.progress(0.0, text=T(f"Rendering {label} with FFmpeg..."))
     try:
         out, note = burn_subtitles(
-            video_path, cues, Path(st.session_state.workdir), style, classic_size,
+            video_path,
+            cues,
+            Path(st.session_state.workdir),
+            style,
+            classic_size,
             lambda p: bar.progress(p, text=T(f"Rendering {label}... {p:.0%}")),
             preview=preview,
+            caption_language=caption_language,
         )
         bar.progress(1.0, text=T("Render complete."))
         if preview:
@@ -2097,18 +2195,28 @@ def run_render(
         st.error(str(e))
 
 
-def render_player_and_export(cues: list[Cue], style: TikTokStyle | None, classic_size: int) -> None:
+
+def render_player_and_export(
+    cues: list[Cue],
+    style: TikTokStyle | None,
+    classic_size: int,
+    caption_language: str = "sq",
+) -> None:
+    is_english = caption_language == "en"
     video_path = Path(st.session_state.video_path)
     size_mb = video_path.stat().st_size / 1_048_576
+
     if size_mb > PLAYER_MAX_MB:
         st.warning(T(f"The source video is {size_mb:.0f} MB, so the in-page player is turned off to save memory."))
     else:
         preview_srt = build_srt(cues, wrap=False).encode("utf-8")
+        subtitle_label = "English" if is_english else "Shqip"
         try:
-            st.video(str(video_path), subtitles={"Shqip": preview_srt})
-        except Exception:  # older Streamlit without subtitle support, or unplayable codec
+            st.video(str(video_path), subtitles={subtitle_label: preview_srt})
+        except Exception:
             st.video(str(video_path))
         st.caption(T("Enable captions with the CC button in the player. MOV files may not preview in every browser; export still works."))
+
     if style is not None:
         st.caption(T("The player shows plain captions. The TikTok/Reels style only appears after rendering."))
 
@@ -2116,13 +2224,20 @@ def render_player_and_export(cues: list[Cue], style: TikTokStyle | None, classic
 
     if style is not None:
         if st.button((f"Preview style (first {PREVIEW_SECONDS} s)" if st.session_state.get("ui_language") == "en" else f"Parapamje e stilit ( {PREVIEW_SECONDS} sekondat e para)")):
-            run_render(video_path, cues, style, classic_size, preview=True)
+            run_render(
+                video_path, cues, style, classic_size,
+                preview=True, caption_language=caption_language,
+            )
+
         preview_path = st.session_state.preview_path
         if preview_path and Path(preview_path).exists():
             st.video(preview_path)
 
     if st.button(T("Export full video with burned-in captions"), type="primary"):
-        run_render(video_path, cues, style, classic_size, preview=False)
+        run_render(
+            video_path, cues, style, classic_size,
+            preview=False, caption_language=caption_language,
+        )
 
     export_path = st.session_state.export_path
     if export_path and Path(export_path).exists():
@@ -2132,9 +2247,12 @@ def render_player_and_export(cues: list[Cue], style: TikTokStyle | None, classic
         else:
             with open(export_path, "rb") as f:
                 st.download_button(
-                    T("Download MP4 with Albanian captions"), data=f,
-                    file_name="captioned_sq.mp4", mime="video/mp4",
+                    "Download MP4 with English captions" if is_english else "Download MP4 with Albanian captions",
+                    data=f,
+                    file_name="captioned_en.mp4" if is_english else "captioned_sq.mp4",
+                    mime="video/mp4",
                 )
+
 
 
 def retry_hint() -> str:
@@ -2165,6 +2283,7 @@ def run_clip_render(
     clip_style: TikTokStyle,
     layout: str,
     x_off: float,
+    caption_language: str = "sq",
 ) -> None:
     out_dir = OUTPUT_ROOT / time.strftime("%Y%m%d_%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2185,6 +2304,7 @@ def run_clip_render(
             note = render_clip(
                 video_path, cues, s_id, e_id, workdir, clip_style, layout, x_off,
                 out_path, video_duration, on_p,
+                caption_language=caption_language,
             )
             if note:
                 notes.add(note)
@@ -2199,11 +2319,20 @@ def run_clip_render(
 
 
 def render_clips_section(
-    cues: list[Cue], style: TikTokStyle | None, api_key: str, gemini_model: str
+    cues: list[Cue],
+    style: TikTokStyle | None,
+    api_key: str,
+    gemini_model: str,
+    caption_language: str = "sq",
 ) -> None:
     st.divider()
     st.subheader(T("Vertical clips (9:16)"))
-    st.caption(T("1) Find key moments, 2) adjust the proposals, 3) render. Clips use the Albanian text above (click Save changes first if you edited it) and are saved to a folder on this PC."))
+    clip_caption_help = (
+        "1) Find key moments, 2) adjust the proposals, 3) render. Clips use the selected English captions above (click Save changes first if you edited them) and are saved to a folder on this PC."
+        if caption_language == "en"
+        else "1) Find key moments, 2) adjust the proposals, 3) render. Clips use the Albanian text above (click Save changes first if you edited it) and are saved to a folder on this PC."
+    )
+    st.caption(T(clip_caption_help))
     if style is None:
         st.info("Clips always use the TikTok/Reels caption style (default settings, because 'Classic subtitles' is selected)." if st.session_state.get("ui_language") == "en" else "Klipet përdorin gjithmonë stilin TikTok/Reels (cilësimet standarde, sepse janë zgjedhur titrat klasikë).")
     clip_style = style or TikTokStyle("Impact", 9.0, True, "Yellow", "Lower-middle")
@@ -2335,7 +2464,17 @@ def render_clips_section(
                     f"{format_ts(cues[s_id - 1].t0)[:-4]} -> {format_ts(cues[e_id - 1].t1)[:-4]}"
                     f"  |  {dur:.0f} s  |  {d['reason']}"
                 )
-                st.caption(T("Opens with: ") + (cues[s_id - 1].text or cues[s_id - 1].en))
+                opening_cue = cues[s_id - 1]
+                opening_text = (
+                    st.session_state.get("english_edits", {}).get(
+                        opening_cue.index, opening_cue.en
+                    )
+                    if caption_language == "en"
+                    else st.session_state.get("albanian_edits", {}).get(
+                        opening_cue.index, opening_cue.text
+                    )
+                )
+                st.caption(T("Opens with: ") + (opening_text or opening_cue.en))
                 if dur > MAX_CLIP_SECONDS:
                     st.warning(f"This clip is longer than {MAX_CLIP_SECONDS} seconds.")
                     valid = False
@@ -2344,7 +2483,16 @@ def render_clips_section(
 
     st.info(T("Rendering is CPU-heavy: expect each clip to take about as long as it plays, or longer."))
     if st.button((f"Render {len(picks)} clip(s)" if st.session_state.get("ui_language") == "en" else f"Gjenero {len(picks)} klip(e)"), type="primary", disabled=not picks):
-        run_clip_render(Path(st.session_state.video_path), cues, picks, clip_style, layout, float(x_off))
+        active_cues = get_caption_cues(cues, caption_language)
+        run_clip_render(
+            Path(st.session_state.video_path),
+            active_cues,
+            picks,
+            clip_style,
+            layout,
+            float(x_off),
+            caption_language=caption_language,
+        )
 
     outputs = st.session_state.clip_outputs
     if outputs:
@@ -2427,6 +2575,12 @@ def render_caption_job_status() -> None:
             st.session_state.video_path = result["video_path"]
             st.session_state.workdir = result["workdir"]
             st.session_state.cues = result["cues"]
+            st.session_state.caption_language = result["target_language"]
+
+            if result["target_language"] == "sq":
+                st.session_state.albanian_edits = {
+                    c.index: c.text for c in result["cues"]
+                }
             st.session_state.transcript_cache = result["transcript_cache"]
             st.session_state.job_id += 1
             st.session_state.caption_error = None
@@ -2481,18 +2635,31 @@ def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> N
 
     active_job = st.session_state.get("caption_job")
 
-    if st.button(
-        T("Generate Albanian subtitles"),
-        type="primary",
-        disabled=active_job is not None,
-    ):
+    gen_sq_col, gen_en_col = st.columns(2)
+    with gen_sq_col:
+        generate_sq = st.button(
+            T("Generate Albanian subtitles"),
+            type="primary",
+            disabled=active_job is not None,
+            use_container_width=True,
+        )
+    with gen_en_col:
+        generate_en = st.button(
+            T("Generate English subtitles"),
+            disabled=active_job is not None,
+            use_container_width=True,
+        )
+
+    target_language = "sq" if generate_sq else "en" if generate_en else None
+
+    if target_language is not None:
         if uploaded is not None and url:
             st.error(T("Provide either an upload or a URL, not both."))
         elif uploaded is None and not url:
             st.error(T("Upload a video or enter a URL first."))
-        elif not api_key:
+        elif target_language == "sq" and not api_key:
             st.error(T("Missing Gemini API key. Set GEMINI_API_KEY or enter it in the sidebar."))
-        elif not gemini_model:
+        elif target_language == "sq" and not gemini_model:
             st.error(T("Enter a Gemini model name in the sidebar."))
         elif uploaded is not None and Path(uploaded.name).suffix.lower() not in (".mp4", ".mov"):
             st.error(T("Only MP4 and MOV uploads are supported."))
@@ -2529,10 +2696,18 @@ def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> N
                     cached = None
                     st.session_state.transcript_cache = None
 
-                client = genai.Client(
-                    api_key=api_key,
-                    http_options=types.HttpOptions(timeout=120_000),
-                )
+                if st.session_state.get("caption_source_key") != key:
+                    st.session_state.english_edits = {}
+                    st.session_state.albanian_edits = {}
+                st.session_state.caption_source_key = key
+                st.session_state.caption_language = target_language
+
+                client = None
+                if target_language == "sq":
+                    client = genai.Client(
+                        api_key=api_key,
+                        http_options=types.HttpOptions(timeout=120_000),
+                    )
 
                 progress = {
                     "stage": "starting",
@@ -2562,6 +2737,7 @@ def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> N
                     cached,
                     progress,
                     progress_lock,
+                    target_language,
                 )
 
                 st.session_state.caption_job = {
@@ -2582,11 +2758,28 @@ def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> N
         left, right = st.columns([1, 1])
         with right:
             st.subheader(T("Subtitle editor"))
-            render_editor(cues, st.session_state.job_id)
+            render_editor(
+                cues,
+                st.session_state.job_id,
+                language=st.session_state.get("caption_language", "sq"),
+            )
         with left:
             st.subheader(T("Preview & export"))
-            render_player_and_export(cues, style, classic_size)
-        render_clips_section(cues, style, api_key, gemini_model)
+            active_language = st.session_state.get("caption_language", "sq")
+            active_cues = get_caption_cues(cues, active_language)
+            render_player_and_export(
+                active_cues,
+                style,
+                classic_size,
+                caption_language=active_language,
+            )
+        render_clips_section(
+            cues,
+            style,
+            api_key,
+            gemini_model,
+            caption_language=st.session_state.get("caption_language", "sq"),
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -3456,9 +3649,10 @@ def render_summary_video(
     aspect: str,
     cues: list[Cue],
     style: TikTokStyle | None,
-    classic_font_size: int
+    classic_font_size: int,
+    caption_language: str = "sq"
 ) -> None:
-    """Render English narration with Albanian captions using Captioner styles."""
+    """Render English narration with selected-language captions using Captioner styles."""
 
     workdir = output.parent
     scale = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
@@ -3479,7 +3673,14 @@ def render_summary_video(
     else:
         width, height = probe_display_size(montage)
         font_file = prepare_font(workdir, style.font)
-        ass_text = build_readable_ass(cues, width, height, style, font_file)
+        ass_text = build_readable_ass(
+            cues,
+            width,
+            height,
+            style,
+            font_file,
+            caption_language=caption_language
+        )
         ass_path = workdir / "summary_captions.ass"
         ass_path.write_text(ass_text, encoding="utf-8")
         vf = f"{scale},ass=summary_captions.ass:fontsdir=."
@@ -3524,8 +3725,12 @@ def run_summary(
     voices: dict[str, str],
     style: TikTokStyle | None,
     classic_font_size: int,
-    progress_callback=None
+    progress_callback=None,
+    subtitle_language: str = "sq"
 ) -> dict[str, Path]:
+
+    if subtitle_language not in ("en", "sq"):
+        raise ValueError("Unsupported subtitle language.")
 
     def report_progress(value: float, message: str) -> None:
         if callable(progress_callback):
@@ -3552,7 +3757,7 @@ def run_summary(
     if plan is None:
         report_progress(0.03, "Preparing source transcript...")
 
-        cues = get_summary_transcript(
+        source_cues = get_summary_transcript(
             video,
             work,
             whisper_size,
@@ -3567,7 +3772,7 @@ def run_summary(
         with st.spinner(
             T("Gemini is preparing the English narration and selecting footage...")
         ):
-            plan = create_summary_plan(client, model, cues)
+            plan = create_summary_plan(client, model, source_cues)
 
         plan_path.write_text(
             json.dumps(plan, ensure_ascii=False, indent=2),
@@ -3621,7 +3826,9 @@ def run_summary(
         json.dumps(style_data, sort_keys=True).encode()
     ).hexdigest()[:10]
 
-    output = render_dir / f"summary_en_audio_sq_subtitles_{style_sig}.mp4"
+    output = render_dir / (
+        f"summary_en_audio_{subtitle_language}_subtitles_{style_sig}.mp4"
+    )
 
     if not valid_video_file(output):
         output.unlink(missing_ok=True)
@@ -3648,56 +3855,148 @@ def run_summary(
 
         report_progress(0.70, "English narration ready.")
 
-        if (
-            not albanian_srt.exists()
-            or albanian_srt.stat().st_size < 20
-            or not cue_cache.exists()
-        ):
-            report_progress(0.73, "Translating subtitles into Albanian...")
-            translate_summary_srt(
-                client, model, english_srt, albanian_srt
+        if subtitle_language == "sq":
+            if (
+                not albanian_srt.exists()
+                or albanian_srt.stat().st_size < 20
+                or not cue_cache.exists()
+            ):
+                report_progress(0.73, "Translating subtitles into Albanian...")
+                translate_summary_srt(
+                    client, model, english_srt, albanian_srt
+                )
+
+            if not cue_cache.exists():
+                raise RuntimeError(
+                    "Translated subtitle timing cache was not created."
+                )
+
+            saved_cues = json.loads(
+                cue_cache.read_text(encoding="utf-8")
+            )
+            cues = [
+                Cue(
+                    int(item["index"]),
+                    item["start"],
+                    item["end"],
+                    item["en"],
+                    item["text"],
+                    t0=float(item["t0"]),
+                    t1=float(item["t1"]),
+                    wt=[float(x) for x in item.get("wt", [])]
+                )
+                for item in saved_cues
+            ]
+            subtitles = albanian_srt
+            report_progress(0.84, "Albanian subtitles ready.")
+
+        else:
+            content = english_srt.read_text(encoding="utf-8-sig")
+            pattern = re.compile(
+                r"(\d+)\s*\n"
+                r"(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*"
+                r"(\d{2}:\d{2}:\d{2},\d{3})\s*\n"
+                r"(.*?)(?=\n\s*\n|\Z)",
+                re.DOTALL
+            )
+            matches = list(pattern.finditer(content))
+
+            if not matches:
+                raise RuntimeError(
+                    "Could not read the English subtitle file."
+                )
+
+            if not word_cache.exists():
+                raise RuntimeError(
+                    "English word-timing cache is missing."
+                )
+
+            boundaries = json.loads(
+                word_cache.read_text(encoding="utf-8")
             )
 
-        report_progress(0.84, "Albanian subtitles ready.")
+            def to_seconds(value: str) -> float:
+                h, m, rest = value.split(":")
+                sec, ms = rest.split(",")
+                return (
+                    int(h) * 3600
+                    + int(m) * 60
+                    + int(sec)
+                    + int(ms) / 1000
+                )
 
-        if not cue_cache.exists():
-            raise RuntimeError("Translated subtitle timing cache was not created.")
+            cues = []
 
-        saved_cues = json.loads(cue_cache.read_text(encoding="utf-8"))
-        cues = [
-            Cue(
-                int(item["index"]),
-                item["start"],
-                item["end"],
-                item["en"],
-                item["text"],
-                t0=float(item["t0"]),
-                t1=float(item["t1"]),
-                wt=[float(x) for x in item.get("wt", [])]
-            )
-            for item in saved_cues
-        ]
+            for match in matches:
+                index = int(match.group(1))
+                start = match.group(2)
+                end = match.group(3)
+                english = " ".join(match.group(4).split())
+
+                if not english:
+                    continue
+
+                t0 = to_seconds(start)
+                t1 = to_seconds(end)
+
+                word_times = [
+                    float(item["start"]) / 1000
+                    for item in boundaries
+                    if t0 - 0.08
+                    <= float(item["start"]) / 1000
+                    < t1 + 0.08
+                ]
+
+                if not word_times:
+                    word_times = [t0]
+
+                cues.append(
+                    Cue(
+                        index,
+                        start,
+                        end,
+                        english,
+                        english,
+                        t0=t0,
+                        t1=t1,
+                        wt=word_times
+                    )
+                )
+
+            if not cues:
+                raise RuntimeError(
+                    "No usable English subtitle captions were found."
+                )
+
+            subtitles = english_srt
+            report_progress(0.84, "English subtitles ready.")
 
         report_progress(0.87, "Rendering final summary video...")
+
         render_summary_video(
             montage,
             audio,
-            albanian_srt,
+            subtitles,
             output,
             aspect,
             cues,
             style,
-            classic_font_size
+            classic_font_size,
+            caption_language=subtitle_language
         )
 
         if not valid_video_file(output):
+            language_name = (
+                "English" if subtitle_language == "en" else "Albanian"
+            )
             raise RuntimeError(
-                "The English narration with Albanian subtitles "
+                f"The English narration with {language_name} subtitles "
                 "did not produce a valid video."
             )
 
     report_progress(1.0, "Summary video completed.")
-    return {"en_sq": output}
+    return {"summary": output}
+
 
 def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
 
@@ -3812,10 +4111,22 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
             key="summary_classic_size"
         )
 
-    if st.button(
-        T("Generate English summary with Albanian subtitles"),
-        type="primary"
-    ):
+    button_en, button_sq = st.columns(2)
+
+    generate_english = button_en.button(
+        T("Generate video with English subtitles"),
+        type="primary",
+        key="summary_generate_en"
+    )
+    generate_albanian = button_sq.button(
+        T("Generate video with Albanian subtitles"),
+        key="summary_generate_sq"
+    )
+
+    if generate_english or generate_albanian:
+        selected_subtitle_language = (
+            "en" if generate_english else "sq"
+        )
 
         st.session_state.summary_outputs = {}
 
@@ -3902,20 +4213,29 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
                     {"en": voice},
                     summary_style,
                     summary_classic_size,
-                    progress_callback=update_summary_progress
+                    progress_callback=update_summary_progress,
+                    subtitle_language=selected_subtitle_language
                 )
 
                 st.session_state.summary_outputs = {
-                    key: str(value)
-                    for key, value in outputs.items()
+                    "summary": str(outputs["summary"]),
+                    "subtitle_language": selected_subtitle_language
                 }
 
-                st.success(
-                    T(
-                        "Your English narrated summary with Albanian subtitles "
-                        "was generated successfully."
+                if selected_subtitle_language == "en":
+                    st.success(
+                        T(
+                            "Your English narrated summary with English subtitles "
+                            "was generated successfully."
+                        )
                     )
-                )
+                else:
+                    st.success(
+                        T(
+                            "Your English narrated summary with Albanian subtitles "
+                            "was generated successfully."
+                        )
+                    )
 
             except genai_errors.APIError as e:
                 st.error(explain_gemini_error(e))
@@ -3929,11 +4249,12 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
 
     outputs = st.session_state.get("summary_outputs", {})
 
-    if outputs and outputs.get("en_sq"):
+    if outputs and outputs.get("summary"):
         st.divider()
         st.subheader(T("Summary output"))
 
-        path = Path(outputs["en_sq"])
+        path = Path(outputs["summary"])
+        subtitle_language = outputs.get("subtitle_language", "sq")
 
         if path.is_file():
             st.video(str(path))
@@ -3942,23 +4263,36 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
             if summary_size_mb > DOWNLOAD_MAX_MB:
                 st.warning(T("The summary video exceeds the 500 MB download limit."))
             else:
+                if subtitle_language == "en":
+                    download_label = (
+                        "Download English video with English subtitles"
+                        if st.session_state.get("ui_language") == "en"
+                        else "Shkarko videon me narrator dhe titra anglisht"
+                    )
+                    download_filename = "summary_english_audio_english_subtitles.mp4"
+                    download_key = "download_summary_en_en"
+                else:
+                    download_label = (
+                        "Download English video with Albanian subtitles"
+                        if st.session_state.get("ui_language") == "en"
+                        else "Shkarko videon me narrator anglisht dhe titra shqip"
+                    )
+                    download_filename = "summary_english_audio_albanian_subtitles.mp4"
+                    download_key = "download_summary_en_sq"
+
                 with path.open("rb") as f:
                     st.download_button(
-                        (
-                            "Download English video with Albanian subtitles"
-                            if st.session_state.get("ui_language") == "en"
-                            else "Shkarko videon me narrator anglisht dhe titra shqip"
-                        ),
+                        download_label,
                         f,
-                        file_name="summary_english_audio_albanian_subtitles.mp4",
+                        file_name=download_filename,
                         mime="video/mp4",
-                        key="download_summary_en_sq"
+                        key=download_key
                     )
 
 def main() -> None:
     st.set_page_config(
         page_title="Albanian AI Studio",
-        page_icon="icon.png",
+        page_icon="favicon.png",
         layout="wide",
         initial_sidebar_state="expanded"
     )
