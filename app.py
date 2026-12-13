@@ -10,6 +10,7 @@ Run:  streamlit run app.py
 from __future__ import annotations
 
 import atexit
+import base64
 import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -125,14 +126,14 @@ def apply_professional_theme() -> None:
     is_light = st.session_state.theme_mode == "light"
     theme_attr = "light" if is_light else "dark"
 
-    bg = "#f8fafc" if is_light else "#0a0a0f"
-    panel = "#ffffff" if is_light else "#141420"
-    border = "#e2e8f0" if is_light else "#2a2a3a"
-    text = "#0f172a" if is_light else "#f8fafc"
-    muted = "#64748b" if is_light else "#94a3b8"
-    input_bg = "#ffffff" if is_light else "#141420"
-    input_border = "#cbd5e1" if is_light else "#2a2a3a"
-    sidebar_bg = "#ffffff" if is_light else "#0d0d15"
+    bg = "#f8fafc" if is_light else "#071426"
+    panel = "#ffffff" if is_light else "#0d1b30"
+    border = "#e2e8f0" if is_light else "#203752"
+    text = "#0f172a" if is_light else "#eaf2ff"
+    muted = "#64748b" if is_light else "#a9bdd4"
+    input_bg = "#ffffff" if is_light else "#0b1a2d"
+    input_border = "#cbd5e1" if is_light else "#29435f"
+    sidebar_bg = "#f1f0f8" if is_light else "#08172a"
     gradient_hero = "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #ec4899 100%)"
     gradient_btn = "linear-gradient(135deg, #6366f1, #8b5cf6)"
     card_shadow = "0 4px 24px rgba(0,0,0,0.06)" if is_light else "0 4px 24px rgba(0,0,0,0.4)"
@@ -144,16 +145,12 @@ def apply_professional_theme() -> None:
     html, body, [class*="css"] {{ font-family: 'Inter', sans-serif !important; }}
     .stApp {{ background: {bg}; color: {text}; }}
     [data-testid="stHeader"] {{ background: transparent; }}
-    .block-container {{ max-width: 1280px; padding: 2rem 1.5rem 6rem 1.5rem; }}
+    .block-container {{ max-width: 1600px; padding: clamp(1rem, 2.5vw, 2.5rem) clamp(1rem, 3vw, 3rem) 5rem; }}
     .stApp p, .stApp span, .stApp label, .stApp h1, .stApp h2, .stApp h3, .stApp h4 {{ color: {text} !important; letter-spacing: -0.01em; }}
     .stApp [data-testid="stWidgetLabel"] label {{ color: {muted} !important; font-weight: 500; }}
     .stApp [data-testid="stCaptionContainer"] {{ color: {muted} !important; }}
     [data-testid="stSidebar"] {{ background: {sidebar_bg}; border-right: 1px solid {border}; }}
     [data-testid="stSidebar"] * {{ color: {text} !important; }}
-    .stButton > button {{ background: {gradient_btn} !important; color: #ffffff !important; border: none !important; border-radius: 12px; padding: 0.7rem 1.5rem; font-weight: 600; font-size: 0.95rem; transition: all 0.2s ease; box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35); }}
-    .stButton > button:hover {{ transform: translateY(-2px); box-shadow: 0 6px 20px rgba(99, 102, 241, 0.5); }}
-    .stButton > button[kind="secondary"] {{ background: transparent !important; color: {text} !important; border: 1px solid {border} !important; box-shadow: none; }}
-    .stButton > button[kind="secondary"]:hover {{ background: {panel} !important; border-color: #6366f1 !important; }}
     input, textarea {{ background: {input_bg} !important; color: {text} !important; border: 1px solid {input_border} !important; border-radius: 10px !important; padding: 0.7rem !important; }}
     input:focus, textarea:focus {{ border-color: #6366f1 !important; box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.15) !important; }}
     [data-baseweb="select"] > div {{ background: {input_bg} !important; border-color: {input_border} !important; border-radius: 10px !important; }}
@@ -197,13 +194,915 @@ def apply_professional_theme() -> None:
     .video-placeholder {{ background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%); border-radius: 24px; padding: 80px 40px; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 300px; border: 1px solid {border}; }}
     .video-play-btn {{ width: 80px; height: 80px; border-radius: 50%; background: {gradient_btn}; display: flex; align-items: center; justify-content: center; font-size: 32px; color: white; margin-bottom: 20px; box-shadow: 0 8px 30px rgba(99, 102, 241, 0.5); }}
     .video-placeholder p {{ color: #94a3b8; font-size: 16px; }}
-    </style>
+    .brand-header {{
+        display: flex;
+        align-items: center;
+        gap: 24px;
+        padding: 16px 0 30px 0;
+        margin-bottom: 30px;
+        border-bottom: 1px solid {border};
+    }}
+    .brand-logo {{
+        width: 104px;
+        height: 104px;
+        object-fit: contain;
+        flex: 0 0 104px;
+    }}
+    .brand-name {{
+        color: {text};
+        font-size: 36px;
+        font-weight: 850;
+        line-height: 1.15;
+        letter-spacing: -1.2px;
+    }}
+    .brand-subtitle {{
+        color: {muted};
+        font-size: 15px;
+        margin-top: 8px;
+        line-height: 1.5;
+    }}
+    @media (max-width: 900px) {{
+        .brand-logo {{ width: 84px; height: 84px; flex-basis: 84px; }}
+        .brand-name {{ font-size: 30px; }}
+    }}
+    @media (max-width: 700px) {{
+        .block-container {{ padding: 1rem 0.85rem 3rem 0.85rem; }}
+        .brand-header {{ gap: 16px; padding: 8px 0 20px 0; margin-bottom: 22px; }}
+        .brand-logo {{ width: 72px; height: 72px; flex-basis: 72px; }}
+        .brand-name {{ font-size: 24px; letter-spacing: -0.6px; }}
+        .brand-subtitle {{ font-size: 12px; }}
+        div[data-testid="stHorizontalBlock"] {{
+            flex-direction: column;
+            gap: 1rem;
+        }}
+        div[data-testid="column"] {{
+            width: 100% !important;
+            flex: 1 1 100% !important;
+            min-width: 100% !important;
+        }}
+        [data-baseweb="tab-list"] {{
+            overflow-x: auto;
+            flex-wrap: nowrap;
+        }}
+        [data-baseweb="tab"] {{
+            white-space: nowrap;
+            padding: 10px 14px;
+        }}
+        .stButton > button {{
+            min-height: 46px;
+        }}
+        [data-testid="stFileUploader"] {{
+            padding: 14px;
+        }}
+    }}
+
+    /* ==========================================
+       ALBANIAN AI STUDIO — PREMIUM UI LAYER
+       Visual-only overrides. No app logic changes.
+       ========================================== */
+
+    .stApp {{
+        background:
+            radial-gradient(ellipse at 12% 0%, rgba(37,99,235,0.20), transparent 42%),
+            radial-gradient(ellipse at 88% 18%, rgba(14,165,233,0.11), transparent 38%),
+            radial-gradient(ellipse at 50% 100%, rgba(30,64,175,0.12), transparent 48%),
+            {bg};
+        background-attachment: fixed;
+    }}
+
+    .block-container {{
+        max-width: 1500px;
+        padding-top: 1.5rem;
+        padding-bottom: 4rem;
+    }}
+
+    /* Brand identity */
+    .brand-header {{
+        gap: 18px;
+        padding: 8px 0 22px;
+        margin-bottom: 24px;
+        border-bottom: 1px solid {border};
+    }}
+
+    .brand-logo {{
+        width: 68px;
+        height: 68px;
+        flex-basis: 68px;
+    }}
+
+    .brand-name {{
+        font-size: 30px;
+        font-weight: 800;
+        letter-spacing: -1.1px;
+    }}
+
+    .brand-subtitle {{
+        font-size: 13px;
+        letter-spacing: 0.01em;
+    }}
+
+    /* Main workspace typography */
+    .stApp h1 {{
+        font-size: clamp(1.8rem, 3vw, 2.35rem);
+        font-weight: 800;
+        letter-spacing: -0.055em;
+        line-height: 1.15;
+        margin-bottom: 0.35rem;
+    }}
+
+    .stApp h2 {{
+        font-size: 1.35rem;
+        font-weight: 750;
+        letter-spacing: -0.035em;
+    }}
+
+    .stApp h3 {{
+        font-size: 1.05rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+    }}
+
+    .stApp [data-testid="stCaptionContainer"] p {{
+        font-size: 0.86rem;
+        line-height: 1.6;
+    }}
+
+    /* Sidebar — visually integrated with the main studio */
+    [data-testid="stSidebar"] {{
+        background: linear-gradient(
+            160deg,
+            {sidebar_bg} 0%,
+            {bg} 58%,
+            {panel} 100%
+        ) !important;
+        border-right: 1px solid {border};
+    }}
+
+    [data-testid="stSidebar"] > div:first-child {{
+        background: transparent !important;
+    }}
+
+    [data-testid="stSidebarContent"] {{
+        background: transparent !important;
+    }}
+
+    [data-testid="stSidebarContent"] {{
+        padding: 1.2rem 1rem 2rem;
+    }}
+
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] {{
+        margin-bottom: 0.25rem;
+    }}
+
+    [data-testid="stSidebar"] hr {{
+        margin: 1.15rem 0;
+        opacity: 0.7;
+    }}
+
+    [data-testid="stSidebar"] [data-testid="stSubheader"] {{
+        margin-top: 0.5rem;
+    }}
+
+    /* SIDEBAR BRAND */
+    .sidebar-brand {{
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 10px 8px 22px;
+        margin-bottom: 12px;
+        border-bottom: 1px solid {border};
+    }}
+
+    .sidebar-brand-logo {{
+        width: 46px;
+        height: 46px;
+        flex: 0 0 46px;
+        object-fit: contain;
+        display: block;
+    }}
+
+    .sidebar-brand-title {{
+        color: {text} !important;
+        font-size: 0.98rem;
+        font-weight: 750;
+        letter-spacing: -0.035em;
+        line-height: 1.3;
+    }}
+
+    .sidebar-brand-caption {{
+        color: {muted} !important;
+        font-size: 0.61rem;
+        font-weight: 750;
+        letter-spacing: 0.13em;
+        margin-top: 4px;
+    }}
+
+    .sidebar-section-label {{
+        color: {muted} !important;
+        font-size: 0.66rem;
+        font-weight: 800;
+        letter-spacing: 0.12em;
+        margin: 12px 0 9px 4px;
+    }}
+
+    /* WORKSPACE NAVIGATION */
+    [data-testid="stSidebar"] [class*="st-key-studio_workspace_navigation"] {{
+        margin-top: 0;
+        margin-bottom: 12px;
+    }}
+
+    [data-testid="stSidebar"] [class*="st-key-studio_workspace_navigation"] [role="radiogroup"] {{
+        gap: 7px;
+    }}
+
+    [data-testid="stSidebar"] [class*="st-key-studio_workspace_navigation"] [role="radiogroup"] > label {{
+        display: flex;
+        align-items: center;
+        min-height: 47px;
+        padding: 9px 12px;
+        border: 1px solid transparent;
+        border-radius: 11px;
+        background: transparent;
+        transition: background 0.18s ease, border-color 0.18s ease;
+    }}
+
+    [data-testid="stSidebar"] [class*="st-key-studio_workspace_navigation"] [role="radiogroup"] > label:hover {{
+        background: rgba(129,140,248,0.08);
+        border-color: rgba(129,140,248,0.18);
+    }}
+
+    [data-testid="stSidebar"] [class*="st-key-studio_workspace_navigation"] [role="radiogroup"] > label:has(input:checked) {{
+        background: rgba(99,102,241,0.14);
+        border: 1px solid rgba(129,140,248,0.34);
+        box-shadow: inset 3px 0 0 #818cf8;
+    }}
+
+    [data-testid="stSidebar"] [class*="st-key-studio_workspace_navigation"] [role="radiogroup"] > label p {{
+        font-size: 0.88rem;
+        font-weight: 650;
+        color: {text} !important;
+    }}
+
+    [data-testid="stSidebar"] [class*="st-key-studio_workspace_navigation"] [role="radiogroup"] > label:has(input:checked) p {{
+        color: #818cf8 !important;
+        font-weight: 750;
+    }}
+
+    /* SIDEBAR CONTROLS */
+    [data-testid="stSidebar"] [data-testid="stTextInput"] input,
+    [data-testid="stSidebar"] [data-baseweb="select"] > div {{
+        border-radius: 10px;
+    }}
+
+    [data-testid="stSidebar"] [data-testid="stSlider"] {{
+        padding-top: 3px;
+        padding-bottom: 5px;
+    }}
+
+    [data-testid="stSidebar"] [data-testid="stCheckbox"] {{
+        padding: 3px 0;
+    }}
+
+    [data-testid="stSidebar"] .stButton > button {{
+        min-height: 42px;
+        border-radius: 10px;
+    }}
+
+    @media (max-width: 768px) {{
+        [data-testid="stSidebarContent"] {{
+            padding: 0.8rem 0.75rem 1.5rem;
+        }}
+
+        .sidebar-brand {{
+            padding-bottom: 16px;
+        }}
+    }}
+
+    /* Workspace tabs */
+    [data-baseweb="tab-list"] {{
+        padding: 5px;
+        gap: 6px;
+        border-radius: 14px;
+        background: {panel};
+        border: 1px solid {border};
+        box-shadow: {card_shadow};
+    }}
+
+    [data-baseweb="tab"] {{
+        min-height: 44px;
+        border-radius: 10px;
+        padding: 0.65rem 1.35rem;
+        font-size: 0.9rem;
+        font-weight: 650;
+        transition: background 0.2s ease, color 0.2s ease;
+    }}
+
+    [data-baseweb="tab"][aria-selected="true"] {{
+        background: {gradient_btn} !important;
+        color: #ffffff !important;
+        box-shadow: 0 3px 12px rgba(99,102,241,0.22);
+    }}
+
+    /* Inputs and selectors */
+    [data-baseweb="select"] > div,
+    [data-testid="stTextInput"] input,
+    [data-testid="stTextArea"] textarea {{
+        border-radius: 11px !important;
+        min-height: 43px;
+    }}
+
+    [data-testid="stSlider"] {{
+        padding-top: 0.35rem;
+        padding-bottom: 0.35rem;
+    }}
+
+    /* Upload zone */
+    [data-testid="stFileUploader"] {{
+        border: 1px dashed rgba(129,140,248,0.55);
+        border-radius: 15px;
+        background: linear-gradient(135deg, rgba(99,102,241,0.10), rgba(168,85,247,0.055) 55%, {panel});
+        padding: 18px;
+        transition: border-color 0.2s ease, background 0.2s ease;
+    }}
+
+    [data-testid="stFileUploader"]:hover {{
+        border-color: #818cf8;
+        background: rgba(99,102,241,0.035);
+    }}
+
+    /* Containers and workspace surfaces */
+    [data-testid="stVerticalBlockBorderWrapper"] {{
+        border-radius: 16px;
+        border-color: {border} !important;
+        background: linear-gradient(145deg, rgba(99,102,241,0.055), rgba(168,85,247,0.025) 48%, {panel});
+        box-shadow: {card_shadow};
+    }}
+
+    [data-testid="stAlert"] {{
+        border-radius: 12px;
+    }}
+
+    /* Video preview */
+    [data-testid="stVideo"] {{
+        border-radius: 16px;
+        overflow: hidden;
+        border: 1px solid {border};
+        background: #09090f;
+        box-shadow: {card_shadow};
+    }}
+
+    video {{
+        border-radius: 14px;
+    }}
+
+    /* Progress and status */
+    [data-testid="stProgress"] > div > div {{
+        background: {gradient_btn};
+        border-radius: 99px;
+    }}
+
+    /* Responsive adjustments */
+    @media (max-width: 900px) {{
+        .block-container {{
+            padding-left: 1.2rem;
+            padding-right: 1.2rem;
+        }}
+    }}
+
+    @media (max-width: 700px) {{
+        .brand-header {{
+            gap: 12px;
+            padding-bottom: 16px;
+        }}
+
+        .brand-logo {{
+            width: 58px;
+            height: 58px;
+            flex-basis: 58px;
+        }}
+
+        .brand-name {{
+            font-size: 23px;
+        }}
+
+        .brand-subtitle {{
+            font-size: 11px;
+        }}
+
+        [data-baseweb="tab"] {{
+            padding: 0.6rem 0.8rem;
+            font-size: 0.82rem;
+        }}
+
+        [data-testid="stVerticalBlockBorderWrapper"] {{
+            border-radius: 13px;
+        }}
+    }}
+
+
+    /* STUDIO SURFACE REFINEMENT V1 */
+
+    .stApp {{
+        background:
+            radial-gradient(ellipse at 8% 0%, rgba(99,102,241,0.12), transparent 34%),
+            radial-gradient(ellipse at 92% 8%, rgba(168,85,247,0.08), transparent 30%),
+            {bg};
+    }}
+
+    .block-container {{
+        max-width: 1540px;
+        padding-top: 1.8rem;
+        padding-bottom: 5rem;
+    }}
+
+    /* Studio page heading */
+    .studio-workspace-heading {{
+        position: relative;
+        padding: 1.4rem 1.6rem 1.5rem;
+        margin: 0 0 1.6rem;
+        border: 1px solid {border};
+        border-radius: 22px;
+        background:
+            linear-gradient(120deg, rgba(99,102,241,0.10), rgba(168,85,247,0.055) 55%, transparent),
+            {panel};
+        box-shadow: {card_shadow};
+        overflow: hidden;
+    }}
+
+    .studio-workspace-heading::after {{
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 5px;
+        height: 100%;
+        background: {gradient_hero};
+    }}
+
+    .studio-workspace-heading .studio-eyebrow {{
+        color: #8b5cf6 !important;
+        font-size: 0.72rem;
+        font-weight: 800;
+        letter-spacing: 0.14em;
+        margin-bottom: 0.55rem;
+    }}
+
+    .studio-workspace-heading h1 {{
+        margin: 0;
+        font-size: clamp(1.9rem, 3vw, 2.65rem);
+        font-weight: 850;
+        letter-spacing: -0.055em;
+        line-height: 1.15;
+    }}
+
+    .studio-workspace-heading p {{
+        color: {muted} !important;
+        margin: 0.55rem 0 0;
+        font-size: 0.96rem;
+        line-height: 1.6;
+    }}
+
+    /* Main studio panels */
+    .st-key-caption-source-panel,
+    .st-key-caption-generation-panel,
+    .st-key-caption-preview-panel,
+    .st-key-caption-editor-panel,
+    .st-key-summary-source-panel,
+    .st-key-summary-settings-panel,
+    .st-key-summary-generation-panel {{
+        border: 1px solid rgba(129,140,248,0.28) !important;
+        border-radius: 19px !important;
+        background: linear-gradient(145deg, rgba(99,102,241,0.105), rgba(168,85,247,0.055) 52%, {panel}) !important;
+        box-shadow: {card_shadow}, inset 0 1px 0 rgba(255,255,255,0.24);
+        padding: 1.15rem 1.25rem !important;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }}
+
+    .st-key-caption-source-panel:hover,
+    .st-key-caption-generation-panel:hover,
+    .st-key-summary-source-panel:hover,
+    .st-key-summary-settings-panel:hover,
+    .st-key-summary-generation-panel:hover {{
+        border-color: rgba(129,140,248,0.55) !important;
+        box-shadow: 0 8px 28px rgba(99,102,241,0.09);
+    }}
+
+    /* Section labels */
+    .st-key-caption-source-panel h4,
+    .st-key-caption-generation-panel h4,
+    .st-key-caption-preview-panel h3,
+    .st-key-caption-editor-panel h3,
+    .st-key-summary-source-panel h3,
+    .st-key-summary-settings-panel h3,
+    .st-key-summary-generation-panel h3 {{
+        font-weight: 750;
+        letter-spacing: -0.025em;
+    }}
+
+    .studio-section-heading {{
+        margin: 1.8rem 0 1.1rem;
+        padding-bottom: 0.85rem;
+        border-bottom: 1px solid {border};
+    }}
+
+    .studio-section-heading .studio-eyebrow {{
+        color: #8b5cf6 !important;
+        font-size: 0.7rem;
+        font-weight: 800;
+        letter-spacing: 0.13em;
+        margin-bottom: 0.35rem;
+    }}
+
+    .studio-section-heading h2 {{
+        font-size: clamp(1.35rem, 2.2vw, 1.8rem);
+        font-weight: 800;
+        letter-spacing: -0.045em;
+        margin: 0;
+    }}
+
+    /* Upload area */
+    [data-testid="stFileUploader"] {{
+        border: 1.5px dashed rgba(129,140,248,0.55) !important;
+        border-radius: 15px !important;
+        background: rgba(99,102,241,0.035) !important;
+        padding: 1rem !important;
+    }}
+
+    [data-testid="stFileUploader"]:hover {{
+        border-color: #8b5cf6 !important;
+        background: rgba(99,102,241,0.075) !important;
+    }}
+
+    /* Inputs */
+    [data-testid="stTextInput"] input,
+    [data-testid="stTextArea"] textarea,
+    [data-baseweb="select"] > div {{
+        border-radius: 12px !important;
+    }}
+
+    /* Video workspace */
+    .st-key-caption-preview-panel [data-testid="stVideo"],
+    .st-key-caption-preview-panel video,
+    [data-testid="stVideo"] {{
+        border-radius: 15px !important;
+        overflow: hidden;
+    }}
+
+    /* Sidebar refinement */
+    [data-testid="stSidebar"] {{
+        box-shadow: 5px 0 28px rgba(15,23,42,0.035);
+    }}
+
+    [data-testid="stSidebar"] [data-testid="stWidgetLabel"] label {{
+        font-size: 0.83rem;
+        font-weight: 650;
+    }}
+
+    @media (max-width: 700px) {{
+        .studio-workspace-heading {{
+            padding: 1.1rem 1rem 1.2rem;
+            border-radius: 16px;
+        }}
+
+        .st-key-caption-source-panel,
+        .st-key-caption-generation-panel,
+        .st-key-caption-preview-panel,
+        .st-key-caption-editor-panel,
+        .st-key-summary-source-panel,
+        .st-key-summary-settings-panel,
+        .st-key-summary-generation-panel {{
+            padding: 0.85rem !important;
+            border-radius: 15px !important;
+        }}
+    }}
+
+/* STUDIO WORKFLOW STEPPER V1 */
+
+    /* STUDIO WORKFLOW STEPPER V1 */
+
+    .studio-workflow {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 1rem 1.25rem;
+        margin: 0.35rem 0 1.25rem;
+        border: 1px solid {border};
+        border-radius: 16px;
+        background: {panel};
+        box-shadow: {card_shadow};
+    }}
+
+    .studio-step {{
+        display: flex;
+        align-items: center;
+        gap: 0.65rem;
+        min-width: 0;
+        color: {muted};
+        font-size: 0.84rem;
+        font-weight: 650;
+        transition: color 0.2s ease;
+    }}
+
+    .studio-step-number {{
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        width: 32px;
+        height: 32px;
+        border: 1px solid {border};
+        border-radius: 50%;
+        background: {bg};
+        font-size: 0.75rem;
+        font-weight: 800;
+    }}
+
+    .studio-step--active {{
+        color: #8b5cf6;
+    }}
+
+    .studio-step--active .studio-step-number {{
+        color: white;
+        background: linear-gradient(135deg, #6366f1, #a855f7);
+        border-color: transparent;
+        box-shadow: 0 3px 12px rgba(99,102,241,0.22);
+    }}
+
+    .studio-step--done {{
+        color: #16a34a;
+    }}
+
+    .studio-step--done .studio-step-number {{
+        color: white;
+        background: #16a34a;
+        border-color: #16a34a;
+    }}
+
+    .studio-step-line {{
+        height: 1px;
+        flex: 1;
+        min-width: 12px;
+        background: {border};
+    }}
+
+    @media (max-width: 700px) {{
+        .studio-workflow {{
+            align-items: flex-start;
+            flex-direction: column;
+            gap: 0.65rem;
+            padding: 1rem;
+        }}
+
+        .studio-step-line {{
+            width: 1px;
+            height: 12px;
+            margin-left: 15px;
+            flex: none;
+        }}
+    }}
+
+/* PREMIUM CUE EDITOR V1 */
+
+    /* PREMIUM CUE EDITOR V1 */
+
+    .cue-editor-meta {{
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.75rem;
+        margin: 0.5rem 0 1rem;
+        color: {muted};
+        font-size: 0.78rem;
+        font-weight: 650;
+    }}
+
+    [class*="st-key-cue-card-"] {{
+        padding: 0.85rem 0.95rem !important;
+        margin-bottom: 0.7rem;
+        border-radius: 13px !important;
+        border-color: rgba(129,140,248,0.25) !important;
+        background: linear-gradient(135deg, rgba(99,102,241,0.085), rgba(168,85,247,0.035) 60%, {bg}) !important;
+        box-shadow: inset 0 1px 0 rgba(255,255,255,0.18);
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }}
+
+    [class*="st-key-cue-card-"]:hover {{
+        border-color: rgba(129,140,248,0.65) !important;
+        box-shadow: 0 3px 14px rgba(99,102,241,0.07);
+    }}
+
+    .cue-card-heading {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        margin-bottom: 0.45rem;
+    }}
+
+    .cue-card-number {{
+        color: #8b5cf6;
+        font-size: 0.76rem;
+        font-weight: 850;
+        letter-spacing: 0.04em;
+    }}
+
+    .cue-card-time {{
+        color: {muted};
+        font-size: 0.72rem;
+        font-weight: 650;
+        font-variant-numeric: tabular-nums;
+    }}
+
+    [class*="st-key-cue-card-"] [data-testid="stWidgetLabel"] {{
+        display: none;
+    }}
+
+    [class*="st-key-cue-card-"] textarea {{
+        border-radius: 10px !important;
+        line-height: 1.55 !important;
+        font-size: 0.9rem !important;
+    }}
+
+    .cue-editor-meta + div [data-testid="stFormSubmitButton"] button {{
+        min-height: 46px;
+        border-radius: 12px;
+    }}
+
+
+
+
+    /* ==================================================
+       UNIFIED BUTTON SYSTEM — LIGHT & DARK MODE
+       Default: white / dark text
+       Hover: blue / white text
+       Focus after pointer exit: white / dark text
+       ================================================== */
+
+    div[data-testid="stButton"] > button,
+    div[data-testid="stDownloadButton"] > button,
+    div[data-testid="stFormSubmitButton"] > button,
+    .stButton > button,
+    .stDownloadButton > button,
+    button[data-testid^="stBaseButton-"] {{
+        background: #ffffff !important;
+        background-color: #ffffff !important;
+        background-image: none !important;
+        color: #1f2937 !important;
+        border: 1px solid #d1d5db !important;
+        border-radius: 12px !important;
+        box-shadow: none !important;
+        font-weight: 650 !important;
+        min-height: 44px;
+        transition:
+            background-color 0.18s ease,
+            color 0.18s ease,
+            border-color 0.18s ease,
+            box-shadow 0.18s ease !important;
+    }}
+
+    /* Default text color, including nested Streamlit elements */
+    div[data-testid="stButton"] > button *,
+    div[data-testid="stDownloadButton"] > button *,
+    div[data-testid="stFormSubmitButton"] > button *,
+    .stButton > button *,
+    .stDownloadButton > button *,
+    button[data-testid^="stBaseButton-"] * {{
+        color: #1f2937 !important;
+    }}
+
+    /* Blue hover — applies equally to primary and secondary buttons */
+    div[data-testid="stButton"] > button:not(:disabled):hover,
+    div[data-testid="stDownloadButton"] > button:not(:disabled):hover,
+    div[data-testid="stFormSubmitButton"] > button:not(:disabled):hover,
+    .stButton > button:not(:disabled):hover,
+    .stDownloadButton > button:not(:disabled):hover,
+    button[data-testid^="stBaseButton-"]:not(:disabled):hover {{
+        background: #2563eb !important;
+        background-color: #2563eb !important;
+        background-image: none !important;
+        color: #ffffff !important;
+        border-color: #2563eb !important;
+        box-shadow: 0 4px 14px rgba(37,99,235,0.22) !important;
+        transform: translateY(-1px);
+    }}
+
+    /* Force white text on every nested element while hovering */
+    div[data-testid="stButton"] > button:not(:disabled):hover *,
+    div[data-testid="stDownloadButton"] > button:not(:disabled):hover *,
+    div[data-testid="stFormSubmitButton"] > button:not(:disabled):hover *,
+    .stButton > button:not(:disabled):hover *,
+    .stDownloadButton > button:not(:disabled):hover *,
+    button[data-testid^="stBaseButton-"]:not(:disabled):hover * {{
+        color: #ffffff !important;
+    }}
+
+    /* Focus must not keep the button blue after pointer exit */
+    div[data-testid="stButton"] > button:focus:not(:hover),
+    div[data-testid="stButton"] > button:active:not(:hover),
+    div[data-testid="stDownloadButton"] > button:focus:not(:hover),
+    div[data-testid="stDownloadButton"] > button:active:not(:hover),
+    div[data-testid="stFormSubmitButton"] > button:focus:not(:hover),
+    div[data-testid="stFormSubmitButton"] > button:active:not(:hover),
+    .stButton > button:focus:not(:hover),
+    .stButton > button:active:not(:hover),
+    .stDownloadButton > button:focus:not(:hover),
+    .stDownloadButton > button:active:not(:hover),
+    button[data-testid^="stBaseButton-"]:focus:not(:hover),
+    button[data-testid^="stBaseButton-"]:active:not(:hover) {{
+        background: #ffffff !important;
+        background-color: #ffffff !important;
+        background-image: none !important;
+        color: #1f2937 !important;
+        border-color: #9ca3af !important;
+        outline: 2px solid rgba(107,114,128,0.25) !important;
+        outline-offset: 2px !important;
+        box-shadow: none !important;
+        transform: none !important;
+    }}
+
+    div[data-testid="stButton"] > button:focus:not(:hover) *,
+    div[data-testid="stDownloadButton"] > button:focus:not(:hover) *,
+    div[data-testid="stFormSubmitButton"] > button:focus:not(:hover) *,
+    .stButton > button:focus:not(:hover) *,
+    .stDownloadButton > button:focus:not(:hover) *,
+    button[data-testid^="stBaseButton-"]:focus:not(:hover) * {{
+        color: #1f2937 !important;
+    }}
+
+    /* Disabled buttons */
+    div[data-testid="stButton"] > button:disabled,
+    div[data-testid="stDownloadButton"] > button:disabled,
+    div[data-testid="stFormSubmitButton"] > button:disabled,
+    .stButton > button:disabled,
+    .stDownloadButton > button:disabled,
+    button[data-testid^="stBaseButton-"]:disabled {{
+        background: #f3f4f6 !important;
+        background-color: #f3f4f6 !important;
+        background-image: none !important;
+        color: #6b7280 !important;
+        border-color: #d1d5db !important;
+        box-shadow: none !important;
+        outline: none !important;
+        transform: none !important;
+        opacity: 1 !important;
+        cursor: not-allowed !important;
+    }}
+
+    div[data-testid="stButton"] > button:disabled *,
+    div[data-testid="stDownloadButton"] > button:disabled *,
+    div[data-testid="stFormSubmitButton"] > button:disabled *,
+    .stButton > button:disabled *,
+    .stDownloadButton > button:disabled *,
+    button[data-testid^="stBaseButton-"]:disabled * {{
+        color: #6b7280 !important;
+    }}
+
+</style>
     """, unsafe_allow_html=True)
 
     st.markdown(
         f"<script>document.documentElement.setAttribute('data-theme', '{theme_attr}');</script>",
         unsafe_allow_html=True,
     )
+
+def render_brand_header() -> None:
+    """Render the application logo without changing the browser favicon."""
+    logo_html = ""
+    logo_path = Path(__file__).resolve().parent / "icon.svg"
+
+    try:
+        if logo_path.is_file():
+            encoded = base64.b64encode(logo_path.read_bytes()).decode("ascii")
+            logo_html = (
+                f'<img class="brand-logo" '
+                f'src="data:image/svg+xml;base64,{encoded}" '
+                'alt="Albanian AI Studio">'
+            )
+    except OSError:
+        log.exception("Could not load application logo")
+
+    language = st.session_state.get("ui_language", "sq")
+    subtitle = (
+        "AI-powered video creation and editing workspace"
+        if language == "en"
+        else "Platformë inteligjente për krijimin dhe redaktimin e videove"
+    )
+
+    st.markdown(
+        f"""
+        <div class="brand-header">
+            {logo_html}
+            <div>
+                <div class="brand-name">Albanian AI Studio</div>
+                <div class="brand-subtitle">{subtitle}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 UI_TEXT = {
     "AI Captioner & Clips": "AI Captioner & Clips",
     "AI Video Summary": "Përmbledhje AI e videos",
@@ -2112,6 +3011,18 @@ def render_editor(
 ) -> None:
     is_english = language == "en"
 
+    st.caption(
+        T("Edit each subtitle individually. Your changes are applied when saved.")
+    )
+
+    st.markdown(
+        f'<div class="cue-editor-meta">'
+        f'<span>{len(cues)} subtitles</span>'
+        f'<span>{"English" if is_english else "Albanian"} edition</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
     with st.form(f"subtitle_editor_{language}"):
         with st.container(height=650):
             for i, c in enumerate(cues):
@@ -2120,24 +3031,46 @@ def render_editor(
                 )
 
                 if is_english:
-                    reference = f"Shqip: {albanian_text}" if albanian_text else "Shqip: —"
-                    value = st.session_state.get("english_edits", {}).get(c.index, c.en)
+                    reference = (
+                        f"Shqip: {albanian_text}"
+                        if albanian_text else "Shqip: —"
+                    )
+                    value = st.session_state.get(
+                        "english_edits", {}
+                    ).get(c.index, c.en)
                 else:
                     reference = f"EN: {c.en}"
                     value = albanian_text
 
-                st.caption(
-                    f"#{c.index}  {c.start[:-4]} -> {c.end[:-4]}   |   {reference}"
-                )
-                st.text_area(
-                    f"Cue {c.index}" if is_english else f"Titër {c.index}",
-                    value=value,
-                    key=f"cue_{language}_{job_id}_{i}",
-                    height=70,
-                    label_visibility="collapsed",
-                )
+                with st.container(
+                    border=True,
+                    key=f"cue-card-{language}-{job_id}-{i}",
+                ):
+                    st.markdown(
+                        f'<div class="cue-card-heading">'
+                        f'<span class="cue-card-number">#{c.index:03d}</span>'
+                        f'<span class="cue-card-time">'
+                        f'{c.start[:-4]} → {c.end[:-4]}'
+                        f'</span>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
 
-        saved = st.form_submit_button(T("Save changes"), type="primary")
+                    st.caption(reference)
+
+                    st.text_area(
+                        f"Cue {c.index}" if is_english else f"Titër {c.index}",
+                        value=value,
+                        key=f"cue_{language}_{job_id}_{i}",
+                        height=85,
+                        label_visibility="collapsed",
+                    )
+
+        saved = st.form_submit_button(
+            T("Save changes"),
+            type="primary",
+            use_container_width=True,
+        )
 
     if saved:
         if is_english:
@@ -2159,7 +3092,6 @@ def render_editor(
         st.session_state.preview_path = None
         st.session_state.clip_outputs = []
         st.success(T("Changes saved."))
-
 
 
 def run_render(
@@ -2604,51 +3536,105 @@ def render_caption_job_status() -> None:
 
         st.rerun()
 
-def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> None:
-    st.title(T("Albanian AI Captioner"))
-    st.caption(T("English video -> local Whisper transcript -> Gemini Albanian translation -> edit -> burn-in export"))
+def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str, shared_style: TikTokStyle | None, shared_classic_size: int) -> None:
+    st.markdown(
+        """
+        <div class="studio-workspace-heading">
+            <div class="studio-eyebrow">AI VIDEO WORKSPACE</div>
+            <h1>Caption Studio</h1>
+            <p>Transform, edit and export your video subtitles.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
         st.error(T("FFmpeg/ffprobe not found on PATH. Install FFmpeg and restart the terminal."))
         st.stop()
 
-    # Gemini API key, model and Whisper size are shared from main().
-    st.sidebar.divider()
-    mode = st.sidebar.radio(T("Caption style"), ["TikTok / Reels (word highlight)", "Classic subtitles"], format_func=T)
-    style: TikTokStyle | None
-    classic_size = 18
-    if mode.startswith("TikTok"):
-        font = st.sidebar.selectbox(T("Font"), list(FONT_CHOICES), index=0)
-        size_pct = st.sidebar.slider(T("Text size (% of the shorter video side)"), 5, 14, 9)
-        uppercase = st.sidebar.checkbox(T("UPPERCASE text"), value=True)
-        color = st.sidebar.selectbox(T("Highlight colour"), list(HIGHLIGHT_COLORS), index=0, format_func=T)
-        position = st.sidebar.selectbox(T("Position"), POSITIONS, index=0, format_func=T)
-        style = TikTokStyle(font, float(size_pct), uppercase, color, position)
-    else:
-        style = None
-        classic_size = st.sidebar.slider(T("Burned-in font size"), 12, 40, 18)
-    st.sidebar.caption(T("Free-tier Gemini data may be used by Google to improve its products. Avoid private videos."))
+    # Shared subtitle appearance settings are provided by main().
+    style = shared_style
+    classic_size = shared_classic_size
 
-    col_a, col_b = st.columns(2)
-    uploaded = col_a.file_uploader(T("Upload a video (MP4/MOV)"), type=["mp4", "mov"], key="caption_upload")
-    url = col_b.text_input(T("...or paste a video URL (YouTube, TikTok, etc.)"), key="caption_url").strip()
+
+    with st.container(border=True, key="caption-source-panel"):
+        st.markdown("#### 01 · " + T("Source video"))
+        st.caption(
+            T("Upload a video file or paste a supported video URL. Choose one source only.")
+        )
+
+        col_a, col_b = st.columns([1, 1])
+
+        with col_a:
+            uploaded = st.file_uploader(
+                T("Upload a video (MP4/MOV)"),
+                type=["mp4", "mov"],
+                key="caption_upload",
+            )
+
+        with col_b:
+            url = st.text_input(
+                T("...or paste a video URL (YouTube, TikTok, etc.)"),
+                key="caption_url",
+            ).strip()
 
     active_job = st.session_state.get("caption_job")
 
-    gen_sq_col, gen_en_col = st.columns(2)
-    with gen_sq_col:
-        generate_sq = st.button(
-            T("Generate Albanian subtitles"),
-            type="primary",
-            disabled=active_job is not None,
-            use_container_width=True,
-        )
-    with gen_en_col:
-        generate_en = st.button(
-            T("Generate English subtitles"),
-            disabled=active_job is not None,
-            use_container_width=True,
-        )
+    source_ready = uploaded is not None or bool(url)
+    has_output = bool(
+        st.session_state.get("cues")
+        and st.session_state.get("video_path")
+    )
+
+    step_1 = "done" if source_ready else "active"
+    step_2 = (
+        "done" if has_output
+        else "active" if source_ready
+        else "pending"
+    )
+    step_3 = "active" if has_output else "pending"
+
+    workflow_html = (
+        '<div class="studio-workflow">'
+        '<div class="studio-step studio-step--' + step_1 + '">'
+        '<span class="studio-step-number">01</span>'
+        '<span class="studio-step-label">' + T("Source video") + '</span>'
+        '</div>'
+        '<div class="studio-step-line"></div>'
+        '<div class="studio-step studio-step--' + step_2 + '">'
+        '<span class="studio-step-number">02</span>'
+        '<span class="studio-step-label">' + T("Generate subtitles") + '</span>'
+        '</div>'
+        '<div class="studio-step-line"></div>'
+        '<div class="studio-step studio-step--' + step_3 + '">'
+        '<span class="studio-step-number">03</span>'
+        '<span class="studio-step-label">' + T("Edit & Export") + '</span>'
+        '</div>'
+        '</div>'
+    )
+
+    st.markdown(workflow_html, unsafe_allow_html=True)
+
+    with st.container(border=True, key="caption-generation-panel"):
+        st.markdown("#### 02 · " + T("Generate subtitles"))
+        st.caption(T("Choose the subtitle language for your video."))
+
+        gen_sq_col, gen_en_col = st.columns(2)
+
+        with gen_sq_col:
+            generate_sq = st.button(
+                T("Generate Albanian subtitles"),
+                type="primary",
+                disabled=active_job is not None,
+                use_container_width=True,
+            )
+
+        with gen_en_col:
+            generate_en = st.button(
+                T("Generate English subtitles"),
+                disabled=active_job is not None,
+                use_container_width=True,
+            )
 
     target_language = "sq" if generate_sq else "en" if generate_en else None
 
@@ -2755,24 +3741,36 @@ def render_captioner_ui(api_key: str, gemini_model: str, whisper_size: str) -> N
     cues: list[Cue] = st.session_state.cues
     if cues and st.session_state.video_path:
         st.divider()
-        left, right = st.columns([1, 1])
-        with right:
-            st.subheader(T("Subtitle editor"))
-            render_editor(
-                cues,
-                st.session_state.job_id,
-                language=st.session_state.get("caption_language", "sq"),
-            )
-        with left:
-            st.subheader(T("Preview & export"))
-            active_language = st.session_state.get("caption_language", "sq")
-            active_cues = get_caption_cues(cues, active_language)
-            render_player_and_export(
-                active_cues,
-                style,
-                classic_size,
-                caption_language=active_language,
-            )
+        st.markdown(
+            '<div class="studio-section-heading">'
+            '<div class="studio-eyebrow">03 · EDITING WORKSPACE</div>'
+            '<h2>' + T("Preview & export") + ' &nbsp; / &nbsp; '
+            + T("Subtitle editor") + '</h2></div>',
+            unsafe_allow_html=True,
+        )
+
+        preview_col, editor_col = st.columns([1.2, 0.8], gap="large")
+
+        with preview_col:
+            with st.container(border=True, key="caption-preview-panel"):
+                st.subheader(T("Preview & export"))
+                active_language = st.session_state.get("caption_language", "sq")
+                active_cues = get_caption_cues(cues, active_language)
+                render_player_and_export(
+                    active_cues,
+                    style,
+                    classic_size,
+                    caption_language=active_language,
+                )
+
+        with editor_col:
+            with st.container(border=True, key="caption-editor-panel"):
+                st.subheader(T("Subtitle editor"))
+                render_editor(
+                    cues,
+                    st.session_state.job_id,
+                    language=st.session_state.get("caption_language", "sq"),
+                )
         render_clips_section(
             cues,
             style,
@@ -3998,15 +4996,17 @@ def run_summary(
     return {"summary": output}
 
 
-def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
+def render_summary_ui(api_key: str, model: str, whisper_size: str, shared_style: TikTokStyle | None, shared_classic_size: int) -> None:
 
-    st.title(T("AI Video Summary"))
-
-    st.caption(
-        T(
-            "Create an English narrated video summary with synchronized "
-            "Albanian subtitles. AI determines the appropriate summary length."
-        )
+    st.markdown(
+        """
+        <div class="studio-workspace-heading">
+            <div class="studio-eyebrow">AI VIDEO WORKSPACE</div>
+            <h1>Summary Studio</h1>
+            <p>Create concise narrated video summaries with synchronized subtitles.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
     st.warning(
@@ -4022,106 +5022,85 @@ def render_summary_ui(api_key: str, model: str, whisper_size: str) -> None:
         )
         return
 
-    c1, c2 = st.columns(2)
+    with st.container(border=True, key="summary-source-panel"):
+        st.markdown("**01 · SOURCE VIDEO**")
+        st.subheader(T("Source video"))
+        st.caption(T("Upload a video file or provide a video URL. Choose one source only."))
 
-    uploaded = c1.file_uploader(
-        T("Upload source video (MP4/MOV)"),
-        type=["mp4", "mov"],
-        key="summary_upload"
-    )
+        c1, c2 = st.columns(2, gap="large")
 
-    url = c2.text_input(
-        T("Or video URL"),
-        key="summary_url"
-    ).strip()
+        with c1:
+            uploaded = st.file_uploader(
+                T("Upload source video (MP4/MOV)"),
+                type=["mp4", "mov"],
+                key="summary_upload"
+            )
 
-    aspect = st.selectbox(
-        T("Output aspect ratio"),
-        ["16:9", "9:16"],
-        format_func=lambda x: (
-            T("Landscape 16:9")
-            if x == "16:9"
-            else T("Portrait 9:16")
-        )
-    )
+        with c2:
+            url = st.text_input(
+                T("Or video URL"),
+                key="summary_url"
+            ).strip()
 
-    voice = st.selectbox(
-        T("English narrator voice"),
-        [
-            "en-US-GuyNeural",
-            "en-US-JennyNeural",
-            "en-GB-RyanNeural"
-        ],
-        index=0
-    )
+    with st.container(border=True, key="summary-settings-panel"):
+        st.markdown("**02 · VIDEO CONFIGURATION**")
+        st.subheader(T("Video settings"))
+        st.caption(T("Configure the output format and English narration voice."))
 
-    st.subheader(T("Subtitle appearance"))
+        settings_col1, settings_col2 = st.columns(2, gap="large")
 
-    summary_mode = st.radio(
-        T("Caption style"),
-        ["TikTok / Reels (word highlight)", "Classic subtitles"],
-        key="summary_caption_mode"
-    )
+        with settings_col1:
+            aspect = st.selectbox(
+                T("Output aspect ratio"),
+                ["16:9", "9:16"],
+                format_func=lambda x: (
+                    T("Landscape 16:9")
+                    if x == "16:9"
+                    else T("Portrait 9:16")
+                )
+            )
 
-    summary_style: TikTokStyle | None = None
-    summary_classic_size = 18
+        with settings_col2:
+            voice = st.selectbox(
+                T("English narrator voice"),
+                [
+                    "en-US-GuyNeural",
+                    "en-US-JennyNeural",
+                    "en-GB-RyanNeural"
+                ],
+                index=0
+            )
 
-    if summary_mode.startswith("TikTok"):
-        summary_font = st.selectbox(
-            T("Font"),
-            list(FONT_CHOICES),
-            index=0,
-            key="summary_caption_font"
-        )
-        summary_size = st.slider(
-            T("Text size (% of the shorter video side)"),
-            5, 14, 9,
-            key="summary_caption_size"
-        )
-        summary_uppercase = st.checkbox(
-            T("UPPERCASE text"),
-            value=True,
-            key="summary_caption_uppercase"
-        )
-        summary_color = st.selectbox(
-            T("Highlight colour"),
-            list(HIGHLIGHT_COLORS),
-            index=0,
-            format_func=T,
-            key="summary_caption_color"
-        )
-        summary_position = st.selectbox(
-            T("Position"),
-            POSITIONS,
-            index=0,
-            format_func=T,
-            key="summary_caption_position"
-        )
-        summary_style = TikTokStyle(
-            summary_font,
-            float(summary_size),
-            summary_uppercase,
-            summary_color,
-            summary_position
-        )
-    else:
-        summary_classic_size = st.slider(
-            T("Burned-in font size"),
-            12, 40, 18,
-            key="summary_classic_size"
+    # Use the same subtitle appearance configuration as AI Captioner & Clips.
+    summary_style = shared_style
+    summary_classic_size = shared_classic_size
+
+    with st.container(border=True, key="summary-generation-panel"):
+        st.markdown("**03 · GENERATION**")
+        st.subheader(T("Generate video"))
+        st.caption(
+            T(
+                "Choose the subtitle language. The generated narration remains in English."
+            )
         )
 
-    button_en, button_sq = st.columns(2)
+        button_en, button_sq = st.columns(2, gap="large")
 
-    generate_english = button_en.button(
-        T("Generate video with English subtitles"),
-        type="primary",
-        key="summary_generate_en"
-    )
-    generate_albanian = button_sq.button(
-        T("Generate video with Albanian subtitles"),
-        key="summary_generate_sq"
-    )
+        with button_en:
+            generate_english = st.button(
+                T("Generate video with English subtitles"),
+                type="primary",
+                key="summary_generate_en",
+                use_container_width=True
+            )
+
+        with button_sq:
+            generate_albanian = st.button(
+                T("Generate video with Albanian subtitles"),
+                key="summary_generate_sq",
+                use_container_width=True
+            )
+
 
     if generate_english or generate_albanian:
         selected_subtitle_language = (
@@ -4299,20 +5278,54 @@ def main() -> None:
 
     apply_professional_theme()
 
-    # Butoni Light/Dark
-    btn_label = "☀️ Light" if st.session_state.get("theme_mode", "dark") == "dark" else "🌙 Dark"
-    if st.sidebar.button(btn_label, key="theme_toggle", use_container_width=True):
-        st.session_state.theme_mode = "light" if st.session_state.get("theme_mode", "dark") == "dark" else "dark"
-        st.rerun()
     init_state()
-    top_left, top_right = st.columns([4, 1])
-    with top_right:
-        lang_choice = st.selectbox(T("Language / Gjuha"), ["Shqip", "English"],
-                                   index=0 if st.session_state.ui_language == "sq" else 1,
-                                   key="ui_language_selector")
-        st.session_state.ui_language = "sq" if lang_choice == "Shqip" else "en"
-    # One shared Gemini/Whisper configuration for both application modules.
-    st.sidebar.divider()
+    st.session_state.ui_language = "sq"
+
+    # Sidebar brand and workspace navigation.
+    with st.sidebar:
+        sidebar_logo_html = ""
+        sidebar_logo_path = Path(__file__).resolve().parent / "icon.svg"
+
+        try:
+            if sidebar_logo_path.is_file():
+                sidebar_logo_encoded = base64.b64encode(
+                    sidebar_logo_path.read_bytes()
+                ).decode("ascii")
+                sidebar_logo_html = (
+                    f'<img class="sidebar-brand-logo" '
+                    f'src="data:image/svg+xml;base64,{sidebar_logo_encoded}" '
+                    f'alt="Albanian AI Studio">'
+                )
+        except OSError:
+            log.exception("Could not load sidebar application logo")
+
+        st.markdown(
+            f"""
+            <div class="sidebar-brand">
+                {sidebar_logo_html}
+                <div>
+                    <div class="sidebar-brand-title">Albanian AI Studio</div>
+                    <div class="sidebar-brand-caption">CREATIVE WORKSPACE</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="sidebar-section-label">WORKSPACE</div>', unsafe_allow_html=True)
+
+        workspace_options = ["AI Captioner & Clips", "AI Video Summary"]
+        selected_workspace = st.radio(
+            "Workspace",
+            workspace_options,
+            format_func=lambda value: T(value),
+            key="studio_workspace_navigation",
+            label_visibility="collapsed",
+        )
+
+        st.divider()
+        st.markdown('<div class="sidebar-section-label">AI CONFIGURATION</div>', unsafe_allow_html=True)
+
+    # Shared Gemini/Whisper configuration.
     api_key = get_api_key("shared_gemini_api_key")
     gemini_model = st.sidebar.text_input(
         T("Gemini model"), value=DEFAULT_GEMINI_MODEL, key="shared_gemini_model"
@@ -4321,11 +5334,109 @@ def main() -> None:
         T("Whisper model size"), WHISPER_SIZES, index=0, key="shared_whisper_size"
     )
 
-    tabs = st.tabs([T("AI Captioner & Clips"), T("AI Video Summary")])
-    with tabs[0]:
-        render_captioner_ui(api_key, gemini_model, whisper_size)
-    with tabs[1]:
-        render_summary_ui(api_key, gemini_model, whisper_size)
+    # One shared subtitle appearance panel for both studio modules.
+    st.sidebar.divider()
+    st.sidebar.subheader(T("Subtitle appearance"))
+
+    shared_mode = st.sidebar.radio(
+        T("Caption style"),
+        ["TikTok / Reels (word highlight)", "Classic subtitles"],
+        format_func=T,
+        key="shared_caption_mode"
+    )
+
+    shared_style: TikTokStyle | None = None
+    shared_classic_size = 18
+
+    if shared_mode.startswith("TikTok"):
+        shared_font = st.sidebar.selectbox(
+            T("Font"), list(FONT_CHOICES), index=0, key="shared_caption_font"
+        )
+        shared_size = st.sidebar.slider(
+            T("Text size (% of the shorter video side)"),
+            4, 8, 6, key="shared_caption_size"
+        )
+        shared_uppercase = st.sidebar.checkbox(
+            T("UPPERCASE text"), value=True, key="shared_caption_uppercase"
+        )
+        shared_color = st.sidebar.selectbox(
+            T("Highlight colour"),
+            list(HIGHLIGHT_COLORS),
+            index=0,
+            format_func=T,
+            key="shared_caption_color"
+        )
+        shared_position = st.sidebar.selectbox(
+            T("Position"),
+            POSITIONS,
+            index=0,
+            format_func=T,
+            key="shared_caption_position"
+        )
+        shared_style = TikTokStyle(
+            shared_font,
+            float(shared_size),
+            shared_uppercase,
+            shared_color,
+            shared_position
+        )
+    else:
+        shared_classic_size = st.sidebar.slider(
+            T("Burned-in font size"),
+            12, 40, 18,
+            key="shared_classic_size"
+        )
+
+    st.sidebar.caption(
+        T("These subtitle settings are shared by AI Captioner, Clips and AI Video Summary.")
+    )
+
+    st.sidebar.divider()
+    st.sidebar.markdown('<div class="sidebar-section-label">PREFERENCES</div>', unsafe_allow_html=True)
+
+
+    btn_label = "☀️ Light" if st.session_state.get("theme_mode", "dark") == "dark" else "🌙 Dark"
+    if st.sidebar.button(btn_label, key="theme_toggle", use_container_width=True):
+        st.session_state.theme_mode = "light" if st.session_state.get("theme_mode", "dark") == "dark" else "dark"
+        st.rerun()
+
+    render_brand_header()
+
+    # Keep both workspaces mounted to preserve Streamlit widget state.
+    active_page_class = (
+        "caption-workspace-page"
+        if selected_workspace == "AI Captioner & Clips"
+        else "summary-workspace-page"
+    )
+    inactive_page_class = (
+        "summary-workspace-page"
+        if selected_workspace == "AI Captioner & Clips"
+        else "caption-workspace-page"
+    )
+
+    st.markdown(
+        f"""
+        <style>
+        .st-key-{active_page_class} {{
+            display: block !important;
+        }}
+        .st-key-{inactive_page_class} {{
+            display: none !important;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.container(key="caption-workspace-page"):
+        render_captioner_ui(
+            api_key, gemini_model, whisper_size, shared_style, shared_classic_size
+        )
+
+    with st.container(key="summary-workspace-page"):
+        render_summary_ui(
+            api_key, gemini_model, whisper_size, shared_style, shared_classic_size
+        )
 
 
 if __name__ == "__main__":
