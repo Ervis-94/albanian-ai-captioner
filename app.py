@@ -1089,7 +1089,7 @@ def render_brand_header() -> None:
         else "Platformë inteligjente për krijimin dhe redaktimin e videove"
     )
 
-    st.markdown(
+    st.html(
         f"""
         <div class="brand-header">
             {logo_html}
@@ -1098,8 +1098,7 @@ def render_brand_header() -> None:
                 <div class="brand-subtitle">{subtitle}</div>
             </div>
         </div>
-        """,
-        unsafe_allow_html=True,
+        """
     )
 
 
@@ -5299,7 +5298,7 @@ def main() -> None:
         except OSError:
             log.exception("Could not load sidebar application logo")
 
-        st.markdown(
+        st.html(
             f"""
             <div class="sidebar-brand">
                 {sidebar_logo_html}
@@ -5308,8 +5307,7 @@ def main() -> None:
                     <div class="sidebar-brand-caption">CREATIVE WORKSPACE</div>
                 </div>
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
         st.markdown('<div class="sidebar-section-label">WORKSPACE</div>', unsafe_allow_html=True)
 
