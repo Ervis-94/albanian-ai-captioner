@@ -137,6 +137,19 @@ def apply_professional_theme() -> None:
     gradient_hero = "linear-gradient(135deg, #6366f1 0%, #a855f7 50%, #ec4899 100%)"
     gradient_btn = "linear-gradient(135deg, #6366f1, #8b5cf6)"
     card_shadow = "0 4px 24px rgba(0,0,0,0.06)" if is_light else "0 4px 24px rgba(0,0,0,0.4)"
+    ambient_background = (
+        "linear-gradient(135deg, #292957 0%, #1C1D42 42%, #12132E 72%, #090A1C 100%)"
+        if not is_light else
+        f"radial-gradient(ellipse at 8% 0%, rgba(99,102,241,0.12), transparent 34%), "
+        f"radial-gradient(ellipse at 92% 8%, rgba(168,85,247,0.08), transparent 30%), "
+        f"{bg}"
+    )
+
+    sidebar_background = (
+        "linear-gradient(160deg, #25254D 0%, #191A3B 58%, #090A1C 100%)"
+        if not is_light else
+        f"linear-gradient(160deg, {sidebar_bg} 0%, {bg} 58%, {panel} 100%)"
+    )
 
     st.markdown(f"""
     <style>
@@ -262,11 +275,7 @@ def apply_professional_theme() -> None:
        ========================================== */
 
     .stApp {{
-        background:
-            radial-gradient(ellipse at 12% 0%, rgba(37,99,235,0.20), transparent 42%),
-            radial-gradient(ellipse at 88% 18%, rgba(14,165,233,0.11), transparent 38%),
-            radial-gradient(ellipse at 50% 100%, rgba(30,64,175,0.12), transparent 48%),
-            {bg};
+        background: {ambient_background};
         background-attachment: fixed;
     }}
 
@@ -329,12 +338,7 @@ def apply_professional_theme() -> None:
 
     /* Sidebar — visually integrated with the main studio */
     [data-testid="stSidebar"] {{
-        background: linear-gradient(
-            160deg,
-            {sidebar_bg} 0%,
-            {bg} 58%,
-            {panel} 100%
-        ) !important;
+        background: {sidebar_background} !important;
         border-right: 1px solid {border};
     }}
 
@@ -602,12 +606,6 @@ def apply_professional_theme() -> None:
 
     /* STUDIO SURFACE REFINEMENT V1 */
 
-    .stApp {{
-        background:
-            radial-gradient(ellipse at 8% 0%, rgba(99,102,241,0.12), transparent 34%),
-            radial-gradient(ellipse at 92% 8%, rgba(168,85,247,0.08), transparent 30%),
-            {bg};
-    }}
 
     .block-container {{
         max-width: 1540px;
